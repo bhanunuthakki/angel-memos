@@ -18,6 +18,13 @@ Generates private adversarial memos, masked public memos (`buy`/`strong_buy`), a
 - **Scenario probabilities** must sum to `1.0` (tolerance `1e-6`).
 - **Public memo** is mechanically masked from the private memo (company/founder names, check size, post-money valuation, `private_only_terms`).
 
+## External source limits
+
+If a limit below, or one you find in a new source, prevents an answer, stop and report it. Never substitute a proxy silently.
+
+- `src/angel_memos/angellist.py` (AngelList memo PDF / pitch deck): SPV "decks" are often teasers without team slides and vision misses prose-buried names, so founder extraction falls back to the memo text layer; `Stage` comes from the `TERMS` table only (`tests/test_angellist.py`, `tests/test_ingest.py`).
+- `src/angel_memos/investors.py` (`~/.angel-memos/investors.db`): cached web-researched grades expire after `STALE_AFTER_DAYS`; `deals_seen` counts only the owner's logged deals, not total market activity (`tests/test_investors.py`).
+
 ## Validation
 
 1. `uv sync --extra dev` (plain `uv sync` prunes `pytest`/`ruff`/`pyright` from the venv).
