@@ -918,7 +918,13 @@ def build_report_v2(
 
     flags: list[str] = []
     if not deck_present:
-        flags.append("No pitch deck at scoring time - core factors used AL terms only.")
+        if rubric_version is RubricVersion.V2_3:
+            flags.append(
+                "No pitch deck at scoring time — core factors used AngelList memo prose, "
+                "terms, and public research only."
+            )
+        else:
+            flags.append("No pitch deck at scoring time - core factors used AL terms only.")
     for factor in factor_list:
         flags.extend(factor.red_flags)
     flags = dedupe_red_flags(flags)
