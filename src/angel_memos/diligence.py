@@ -19,10 +19,12 @@ pre-parsed text and can spend its budget on synthesis instead of reading.
 
 import math
 import tempfile
+from collections.abc import Sequence
 from html import escape
 from pathlib import Path
 
-from angel_memos.llm import Purpose, extract_structured
+from angel_memos.evidence import build_evidence_pack
+from angel_memos.llm import Purpose, extract_structured, record_llm_calls
 from angel_memos.materials import (
     Materials,
     load_materials,
@@ -50,6 +52,14 @@ from angel_memos.research import (
     render_founder_profiles_text,
     render_recent_events_text,
 )
+from angel_memos.run_manifest import (
+    append_phase_run,
+    build_phase_run_record,
+    cache_hit_snapshot,
+)
+
+DILIGENCE_HTML_FILENAME = "diligence_topics.html"
+DILIGENCE_JSON_FILENAME = "diligence_topics.json"
 
 _SYSTEM_PROMPT = """You produce ADVERSARIAL, DENSE diligence on an angel-
 stage private company. Output structure is opinionated by design: every
@@ -314,7 +324,11 @@ def run_diligence(folder: Path) -> DiligenceTopics:
         anchor_names=angellist.co_investors + _named_anchors(deck_content),
     )
 
-    # Heavy synthesis pass — text-heavy with deck images as fallback.
+    # Heavy synthesis pass — text-heavy with deck images as fallback, gated by
+    # Layer 0 with at most one gate-driven revision.
+    from angel_memos.evals.gates import format_gate_revision_prompt, gate_diligence
+
+    deck_present = materials.deck is not None
     with tempfile.TemporaryDirectory(prefix="angel_memos_diligence_") as tmp_str:
         tmp_dir = Path(tmp_str)
         al_pngs = rasterize_pdf(materials.angellist.path, tmp_dir / "al")
@@ -331,7 +345,7 @@ def run_diligence(folder: Path) -> DiligenceTopics:
             comps,
             events,
         )
-        return extract_structured(
+        topics = extract_structured(
             prompt,
             DiligenceTopics,
             purpose=Purpose.DILIGENCE_TOPICS,
@@ -339,21 +353,120 @@ def run_diligence(folder: Path) -> DiligenceTopics:
             additional_dirs=[str(tmp_dir)],
             image_paths=al_pngs + deck_pngs,
         )
+        gate = gate_diligence(topics, angellist, deck_present=deck_present)
+        if not gate.passed:
+            revision_prompt = format_gate_revision_prompt(prompt, gate.failures)
+            topics = extract_structured(
+                revision_prompt,
+                DiligenceTopics,
+                purpose=Purpose.DILIGENCE_TOPICS,
+                system_prompt=_SYSTEM_PROMPT,
+                additional_dirs=[str(tmp_dir)],
+                image_paths=al_pngs + deck_pngs,
+            )
+        return topics
+
+
+def _load_cached_optional_research(
+    folder: Path,
+) -> tuple[list[FounderProfile], ComparableDeals | None, RecentEvents | None]:
+    """Read already-cached research artifacts without triggering fresh web calls."""
+    from angel_memos.research import (
+        COMPARABLE_DEALS_FILENAME,
+        FOUNDER_PROFILES_FILENAME,
+        RECENT_EVENTS_FILENAME,
+        FounderProfileList,
+    )
+
+    profiles: list[FounderProfile] = []
+    fp_path = folder / FOUNDER_PROFILES_FILENAME
+    if fp_path.is_file():
+        try:
+            profiles = FounderProfileList.model_validate_json(
+                fp_path.read_text(encoding="utf-8")
+            ).profiles
+        except Exception:
+            profiles = []
+
+    comps: ComparableDeals | None = None
+    comps_path = folder / COMPARABLE_DEALS_FILENAME
+    if comps_path.is_file():
+        try:
+            comps = ComparableDeals.model_validate_json(comps_path.read_text(encoding="utf-8"))
+        except Exception:
+            comps = None
+
+    events: RecentEvents | None = None
+    events_path = folder / RECENT_EVENTS_FILENAME
+    if events_path.is_file():
+        try:
+            events = RecentEvents.model_validate_json(events_path.read_text(encoding="utf-8"))
+        except Exception:
+            events = None
+
+    return profiles, comps, events
 
 
 def run_diligence_phase(folder: Path) -> Path:
-    """End-to-end Phase A: run analysis, render HTML, write file.
+    """End-to-end Phase A: run analysis, verify Layer 0 gate, persist JSON + HTML + manifest.
     Returns the path of the written `diligence_topics.html`."""
-    topics = run_diligence(folder)
-    # The terms-gap banner is rendered deterministically from the parsed
-    # metadata (cache-hit here — run_diligence already parsed it), not
-    # entrusted to the LLM output: a wrong net-return figure must be flagged
-    # even if the synthesis pass ignored contract rule 6.
-    materials = load_materials(folder)
-    gaps = load_or_parse_angellist(folder, materials).terms_gaps()
-    html = render_diligence_html(topics, terms_gaps=gaps)
-    out_path = folder / "diligence_topics.html"
+    from angel_memos.evals.gates import gate_diligence
+
+    cache_hits = cache_hit_snapshot(folder)
+    with record_llm_calls() as llm_entries:
+        topics = run_diligence(folder)
+        materials = load_materials(folder)
+        angellist = load_or_parse_angellist(folder, materials)
+        deck_content = load_or_parse_deck(folder, materials)
+        founder_profiles, comps, events = _load_cached_optional_research(folder)
+        pack = build_evidence_pack(
+            materials,
+            angellist,
+            deck_content=deck_content,
+            founder_profiles=founder_profiles,
+            comps=comps,
+            events=events,
+        )
+        gaps = angellist.terms_gaps()
+    gate = gate_diligence(topics, angellist, deck_present=materials.deck is not None)
+    fallback_used = any(bool(entry.fallback_used) for entry in llm_entries)
+    json_path = folder / DILIGENCE_JSON_FILENAME
+    json_path.write_text(topics.model_dump_json(indent=2), encoding="utf-8")
+    evidence_universe = (
+        f"Evidence universe: AL memo"
+        f"{' + pitch deck' if pack.coverage.has_deck else ' (no pitch deck)'}"
+        f"{' + founder profiles' if pack.coverage.has_founders else ''}"
+        f"{' + comps' if pack.coverage.has_comps else ''}"
+        f"{' + recent events' if pack.coverage.has_events else ''}; "
+        "no expert calls, no data room."
+    )
+    html = render_diligence_html(
+        topics,
+        terms_gaps=gaps,
+        gate_failures=[f"[{f.code}] {f.message}" for f in gate.failures],
+        fallback_used=fallback_used,
+        evidence_universe=evidence_universe,
+    )
+    out_path = folder / DILIGENCE_HTML_FILENAME
     out_path.write_text(html, encoding="utf-8")
+    append_phase_run(
+        folder,
+        build_phase_run_record(
+            phase="diligence",
+            folder=folder,
+            cache_hits=cache_hits,
+            llm_entries=llm_entries,
+            outputs=[json_path, out_path],
+            metadata={
+                "deck_present": materials.deck is not None,
+                "terms_gaps_count": len(gaps),
+                "final_verdict": topics.verdict_and_open_questions.verdict,
+                "pack_sha256": pack.pack_sha256,
+                "gate_passed": gate.passed,
+                "gate_failures": len(gate.failures),
+            },
+        ),
+    )
     return out_path
 
 
@@ -370,23 +483,46 @@ _SECTION_ORDER: list[tuple[str, str]] = [
 ]
 
 
-def render_diligence_html(topics: DiligenceTopics, terms_gaps: list[str] | None = None) -> str:
+def render_diligence_html(
+    topics: DiligenceTopics,
+    terms_gaps: list[str] | None = None,
+    *,
+    gate_failures: Sequence[str] = (),
+    fallback_used: bool = False,
+    evidence_universe: str | None = None,
+) -> str:
     """Render `DiligenceTopics` as a standalone HTML document with inline CSS.
     The output is readable in any browser and self-contained (no external
     dependencies). A non-empty `terms_gaps` renders a blocking data-gap
-    banner above everything else — net-return math downstream of an
-    incomplete TERMS parse is wrong, not merely uncertain."""
+    banner above everything else; `gate_failures` renders a REFUSED banner;
+    `fallback_used` surfaces cross-family fallback visibly."""
     company_html = escape(topics.company)
-    banner = ""
+    banners: list[str] = []
+    if gate_failures:
+        fail_items = "".join(f"<li>{escape(msg)}</li>" for msg in gate_failures)
+        banners.append(
+            '<section class="datagap">\n'
+            "<strong>GATE REFUSED</strong> — output still failed Layer 0 checks after revision:"
+            f"<ul>{fail_items}</ul>\n"
+            "</section>"
+        )
+    if fallback_used:
+        banners.append(
+            '<section class="priorities">\n'
+            "<strong>FALLBACK MODEL USED</strong> — one or more calls fell back across "
+            "providers during this run; see `.run_manifest.json`.\n"
+            "</section>"
+        )
     if terms_gaps:
         gap_list = ", ".join(escape(g) for g in terms_gaps)
-        banner = (
+        banners.append(
             '<section class="datagap">\n'
             "<strong>TERMS PARSE INCOMPLETE</strong> — "
             f"{gap_list} parsed as 0.0. All net-return and fee math in this "
             "report is unreliable until the TERMS table is re-captured.\n"
             "</section>"
         )
+    banner = "\n".join(banners)
     parts: list[str] = [
         "<!DOCTYPE html>",
         '<html lang="en">',
@@ -407,6 +543,10 @@ def render_diligence_html(topics: DiligenceTopics, terms_gaps: list[str] | None 
         parts.append("<h2>Supplementary</h2>")
         for supp in topics.supplementary:
             parts.append(_render_section(f"&Dagger; {escape(supp.title)}", supp))
+    if evidence_universe:
+        parts.append(
+            f'<footer class="evidence-universe"><p>{escape(evidence_universe)}</p></footer>'
+        )
     parts.extend(["</body>", "</html>"])
     return "\n".join(parts)
 

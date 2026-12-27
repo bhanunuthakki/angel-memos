@@ -9,12 +9,25 @@ The output (`decision_review.md`) is a working document the user reads to
 decide whether to iterate on `decision.md` before committing the memo.
 """
 
+import re
 from pathlib import Path
 
-from angel_memos.deck import parse_deck_content
-from angel_memos.llm import Purpose, call_llm
-from angel_memos.materials import Materials, load_materials, read_text
-from angel_memos.models import AngelListMetadata, Decision, DeckContent
+from angel_memos.diligence import DILIGENCE_HTML_FILENAME, DILIGENCE_JSON_FILENAME
+from angel_memos.evals.gates import gate_decision_review
+from angel_memos.llm import Purpose, call_llm, record_llm_calls
+from angel_memos.materials import (
+    Materials,
+    load_materials,
+    load_or_parse_deck,
+    read_text,
+)
+from angel_memos.models import AngelListMetadata, Decision, DeckContent, DiligenceTopics
+from angel_memos.run_manifest import (
+    append_phase_run,
+    build_phase_run_record,
+    cache_hit_snapshot,
+)
+from angel_memos.scoring import RESEARCH_MEMO_FILENAME, SCORE_JSON_FILENAME, ScoreReport
 
 _REVIEW_SYSTEM_PROMPT = """You are a senior investor reviewing another
 investor's stated decision on a private deal. Your sole job in this pass is
@@ -66,31 +79,72 @@ materials and stated rationale, or does it need rework? Be direct. Use
 def run_decision_review(folder: Path) -> Path:
     """End-to-end adversarial review of `<folder>/decision.md`. Writes
     `<folder>/decision_review.md` and returns the path."""
-    from angel_memos.memo import parse_decision
+    from angel_memos.memo import load_or_parse_angellist, parse_decision
 
     decision_path = folder / "decision.md"
     if not decision_path.is_file():
         raise FileNotFoundError(f"decision.md not found in {folder}. Run /angel-decide first.")
 
-    from angel_memos.memo import load_or_parse_angellist
+    cache_hits = cache_hit_snapshot(folder)
+    with record_llm_calls() as llm_entries:
+        decision = parse_decision(decision_path)
+        materials = load_materials(folder)
+        angellist = load_or_parse_angellist(folder, materials)
+        deck_content = load_or_parse_deck(folder, materials)
 
-    decision = parse_decision(decision_path)
-    materials = load_materials(folder)
-    angellist = load_or_parse_angellist(folder, materials)
-    deck_path = materials.deck.path if materials.deck is not None else None
-    deck_content = parse_deck_content(deck_path) if deck_path is not None else None
-
-    prompt = _build_review_prompt(decision, angellist, deck_content, materials)
-    review_md = call_llm(
-        prompt,
-        purpose=Purpose.DECISION_REVIEW,
-        system_prompt=_REVIEW_SYSTEM_PROMPT,
-        timeout_seconds=600,
-    )
+        prompt, observed_inputs = _build_review_prompt(decision, angellist, deck_content, materials)
+        review_md = call_llm(
+            prompt,
+            purpose=Purpose.DECISION_REVIEW,
+            system_prompt=_REVIEW_SYSTEM_PROMPT,
+            timeout_seconds=600,
+        )
 
     out_path = folder / "decision_review.md"
     out_path.write_text(review_md, encoding="utf-8")
+    gate = gate_decision_review(
+        review_md,
+        expected_inputs=observed_inputs,
+        observed_inputs=observed_inputs,
+    )
+    append_phase_run(
+        folder,
+        build_phase_run_record(
+            phase="review",
+            folder=folder,
+            cache_hits=cache_hits,
+            llm_entries=llm_entries,
+            outputs=[out_path],
+            metadata={
+                "inputs_included": ",".join(observed_inputs),
+                "gate_passed": gate.passed,
+                "gate_failures": len(gate.failures),
+            },
+        ),
+    )
     return out_path
+
+
+_STYLE_RE = re.compile(r"<style\b[^>]*>.*?</style>", re.IGNORECASE | re.DOTALL)
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _load_diligence_context(folder: Path) -> tuple[str, str | None]:
+    """Prefer structured `diligence_topics.json`; fall back to CSS-stripped HTML."""
+    json_path = folder / DILIGENCE_JSON_FILENAME
+    if json_path.is_file():
+        try:
+            topics = DiligenceTopics.model_validate_json(json_path.read_text(encoding="utf-8"))
+            return topics.model_dump_json(indent=2)[:12000], DILIGENCE_JSON_FILENAME
+        except Exception:
+            pass
+    html_path = folder / DILIGENCE_HTML_FILENAME
+    if html_path.is_file():
+        raw = html_path.read_text(encoding="utf-8", errors="replace")
+        no_css = _STYLE_RE.sub("", raw)
+        plain = re.sub(r"\s+", " ", _TAG_RE.sub(" ", no_css)).strip()
+        return plain[:12000], DILIGENCE_HTML_FILENAME
+    return "", None
 
 
 def _build_review_prompt(
@@ -98,15 +152,44 @@ def _build_review_prompt(
     angellist: AngelListMetadata,
     deck_content: DeckContent | None,
     materials: Materials,
-) -> str:
-    """Compose a text-heavy prompt for the review pass. We don't re-send
-    the rasterized PDFs — the deal facts come from the pre-parsed AL +
-    deck content, and the diligence_topics.html (if present) is included
-    as additional context the user already reviewed."""
-    diligence_path = materials.folder / "diligence_topics.html"
-    diligence_excerpt = ""
-    if diligence_path.is_file():
-        diligence_excerpt = diligence_path.read_text(encoding="utf-8")
+) -> tuple[str, list[str]]:
+    """Compose a text-heavy prompt including decision, cached deck, diligence
+    JSON (or CSS-stripped HTML), scorecard, and deep research memo when present."""
+    observed: list[str] = ["decision.md"]
+    diligence_text, diligence_source = _load_diligence_context(materials.folder)
+    if diligence_source is not None:
+        observed.append(diligence_source)
+
+    score_summary = ""
+    score_path = materials.folder / SCORE_JSON_FILENAME
+    if score_path.is_file():
+        try:
+            report = ScoreReport.model_validate_json(score_path.read_text(encoding="utf-8"))
+            observed.append(SCORE_JSON_FILENAME)
+            effective = (report.effective_band or report.band).value
+            factor_lines = "\n".join(
+                f"    - {f.name.value}: {f.score:.0f}/100 ({f.confidence.value})"
+                for f in report.factors
+                if f.score is not None
+            )
+            score_summary = (
+                f"SCORECARD ({report.rubric_version.value}, {report.tier} tier):\n"
+                f"  Total: {report.total:.1f}/100 (raw={report.band.value}, effective={effective})\n"
+                f"  Archetype: {report.archetype.value}\n"
+                f"{factor_lines}\n"
+            )
+            if report.red_flags:
+                score_summary += "  Red flags:\n" + "".join(
+                    f"    - {flag}\n" for flag in report.red_flags[:10]
+                )
+        except Exception:
+            pass
+
+    research_memo_text = ""
+    research_path = materials.folder / RESEARCH_MEMO_FILENAME
+    if research_path.is_file():
+        observed.append(RESEARCH_MEMO_FILENAME)
+        research_memo_text = research_path.read_text(encoding="utf-8")[:16000]
 
     notes_text = "\n\n".join(f"--- {n.path.name} ---\n{read_text(n)}" for n in materials.notes)
 
@@ -125,11 +208,13 @@ def _build_review_prompt(
 
     deck_summary = ""
     if deck_content is not None:
+        observed.append(".deck_content_cache.json")
         deck_summary = (
             "Pitch-deck content (pre-parsed):\n"
             f"  Product: {deck_content.product_description}\n"
             f"  ICP: {deck_content.icp}\n"
             f"  Wedge: {deck_content.primary_use_case}\n"
+            f"  Pricing: {deck_content.pricing_model or '(undisclosed)'}\n"
             f"  Traction: {deck_content.traction or '(undisclosed)'}\n"
             f"  Competitors mentioned: "
             f"{', '.join(deck_content.competitors_mentioned) if deck_content.competitors_mentioned else '(none)'}\n"
@@ -154,8 +239,12 @@ def _build_review_prompt(
     sections: list[str] = [al_summary]
     if deck_summary:
         sections.append(deck_summary)
-    if diligence_excerpt:
-        sections.extend(["Diligence topics (HTML, for reference):", diligence_excerpt[:8000]])
+    if score_summary:
+        sections.append(score_summary)
+    if diligence_text:
+        sections.extend([f"Diligence topics ({diligence_source}):", diligence_text])
+    if research_memo_text:
+        sections.extend(["Deep research memo (excerpt):", research_memo_text])
     sections.append(decision_summary)
     if notes_text:
         sections.append("Freeform notes:")
@@ -165,4 +254,4 @@ def _build_review_prompt(
         "specific, and constructive. The user is paying you to find what "
         "they missed."
     )
-    return "\n\n".join(sections)
+    return "\n\n".join(sections), observed

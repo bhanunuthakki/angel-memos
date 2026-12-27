@@ -1,25 +1,36 @@
-"""Governed, provider-neutral application-LLM entry point.
+"""Governed, subscription-first application-LLM entry point.
 
-Synced with earnings-summary's Gemini-first + Claude-fallback architecture and
-governed by agent-instructions' fleet routing policy (`preferred_provider_order`
-and `subscription_route`). Private prompts and responses are represented in the
-ledger only by SHA-256 hashes.
+Aligned directly with `earnings-summary/src/kernel/llm.py` and `directives/llm_calls.md`:
+  - Subscription CLIs are the ONLY automatic path (`agy -p` for Gemini models,
+    `claude -p` for Claude models). Both run in isolated temporary directories
+    with all provider API keys stripped (`DROP_ENV`) so ambient credentials can
+    never silently switch a call to metered billing.
+  - Metered Gemini Developer API (`GEMINI_API_KEY`) is HARD-DISABLED by default.
+    It runs only when explicitly opted in via `ANGEL_MEMOS_ALLOW_METERED_GEMINI=1`
+    with a positive `ANGEL_MEMOS_SPEND_CAP_USD` cap, stopping immediately once
+    the cap is reached.
+  - Private prompts and responses are represented in the ledger only by SHA-256 hashes.
 """
 
 from __future__ import annotations
 
 import base64
 import contextlib
+import contextvars
 import hashlib
 import importlib.util
 import json
 import logging
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
+import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -35,6 +46,50 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT_SECONDS = 600
 AGENT_INSTRUCTIONS_ROOT_ENV_VAR = "AGENT_INSTRUCTIONS_HOME"
+DISABLE_FALLBACK_ENV_VAR = "ANGEL_MEMOS_DISABLE_FALLBACK"
+ALLOW_METERED_GEMINI_ENV_VAR = "ANGEL_MEMOS_ALLOW_METERED_GEMINI"
+SPEND_CAP_ENV_VAR = "ANGEL_MEMOS_SPEND_CAP_USD"
+
+# Mirror earnings-summary/src/kernel/llm.py:DROP_ENV — stripped from every
+# subscription CLI child environment so ambient keys can never trigger metered billing.
+DROP_ENV: tuple[str, ...] = (
+    "FMP_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_API_KEY",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+)
+
+_AGY_MODEL_MAP: dict[str, str] = {
+    "gemini-4-neon": "gemini-4-neon-high",
+    "gemini-4-hydrogen": "gemini-4-hydrogen-medium",
+    "gemini-4-carbon": "gemini-4-carbon-high",
+    "gemini-4-argon": "gemini-4-carbon-high",
+}
+
+_QUOTA_MARKERS: tuple[str, ...] = (
+    "usage limit",
+    "limit will reset",
+    "weekly limit",
+    "5-hour limit",
+    "out of extra usage",
+    "quota",
+    "rate limit",
+)
+
+_METERED_SPEND_LOCK = threading.Lock()
+_metered_spend_usd: float = 0.0
+
+_fallback_disabled: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_angel_memos_fallback_disabled", default=False
+)
+_call_recorder: contextvars.ContextVar[list[LedgerEntry] | None] = contextvars.ContextVar(
+    "_angel_memos_call_recorder", default=None
+)
 
 # Inline base64 requests on Gemini Interactions cap at 20 MB total payload.
 # Keep a generous margin for prompt text and base64 (~33%) overhead; larger
@@ -51,7 +106,7 @@ _AUTH_ERROR_MARKERS = (
 
 GEMINI_WORKHORSE_MODEL = "gemini-4-hydrogen"
 GEMINI_DRIVER_MODEL = "gemini-4-neon"
-CLAUDE_FALLBACK_MODEL = "claude-opus-4-7"
+CLAUDE_FALLBACK_MODEL = "claude-opus-5-6"
 
 
 class Purpose(StrEnum):
@@ -220,13 +275,16 @@ MODEL_ROUTES: dict[Purpose, ModelRoute] = {
 }
 
 # Public API list prices ($/MTok input, output) verified against
-# agent-instructions/procedures/model-frontier.REFERENCE.md (2026-11-25).
+# agent-instructions/antigravity/skills/llm-ops/llm-ops.REFERENCE.md (2026-12-25).
 _PUBLIC_PRICES_USD_PER_MTOK: dict[str, tuple[float, float]] = {
     "gemini-4-hydrogen": (1.50, 7.50),
     "gemini-4-neon": (3.00, 15.00),
-    "gemini-4-carbon": (2.00, 10.00),
-    "gemini-4-argon": (2.00, 10.00),
+    "gemini-4-carbon": (4.00, 20.00),
+    "gemini-4-argon": (4.00, 20.00),
     "gemini-3.5-flash-lite": (0.30, 2.50),
+    "claude-sonnet-5-6": (2.00, 10.00),
+    "claude-opus-5-5": (4.00, 20.00),
+    "claude-opus-5-6": (4.00, 20.00),
     "claude-opus-4-7": (5.00, 25.00),
     "claude-opus-4-8": (5.00, 25.00),
 }
@@ -240,7 +298,7 @@ class GeminiSetupError(RuntimeError):
     """Gemini Developer API credentials are missing or rejected."""
 
 
-class _LedgerEntry(BaseModel):
+class LedgerEntry(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     run_id: str
@@ -262,6 +320,281 @@ class _LedgerEntry(BaseModel):
     response_sha256: str | None = None
 
 
+_LedgerEntry = LedgerEntry
+
+
+def is_fallback_disabled() -> bool:
+    """True when eval mode disables cross-provider fallback."""
+    if _fallback_disabled.get():
+        return True
+    raw = os.environ.get(DISABLE_FALLBACK_ENV_VAR, "").strip().casefold()
+    return raw in {"1", "true", "yes", "on"}
+
+
+@contextlib.contextmanager
+def disable_fallback() -> Generator[None]:
+    """Eval-only guard: turn primary-transport failure into an error instead of
+    silently falling back to a different model family."""
+    token = _fallback_disabled.set(True)
+    try:
+        yield
+    finally:
+        _fallback_disabled.reset(token)
+
+
+@contextlib.contextmanager
+def record_llm_calls() -> Generator[list[LedgerEntry]]:
+    """Capture every `LedgerEntry` logged within this block for manifest/eval use."""
+    captured: list[LedgerEntry] = []
+    token = _call_recorder.set(captured)
+    try:
+        yield captured
+    finally:
+        _call_recorder.reset(token)
+
+
+def subscription_env() -> dict[str, str]:
+    """Child environment for subscription CLIs (`agy`, `claude`): strip all API keys."""
+    env = {k: v for k, v in os.environ.items() if k not in DROP_ENV}
+    env.pop("ANTHROPIC_BASE_URL", None)
+    return env
+
+
+_subscription_env = subscription_env
+
+
+def is_metered_gemini_enabled() -> bool:
+    """True only when the owner explicitly opted into metered AI Studio calls for this run."""
+    raw = os.environ.get(ALLOW_METERED_GEMINI_ENV_VAR, "").strip().casefold()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _metered_spend_cap_usd() -> float:
+    raw = os.environ.get(SPEND_CAP_ENV_VAR, "").strip()
+    if not raw:
+        raise GeminiSetupError(
+            f"{ALLOW_METERED_GEMINI_ENV_VAR}=1 requires an explicit positive {SPEND_CAP_ENV_VAR}."
+        )
+    try:
+        cap = float(raw)
+    except ValueError:
+        raise GeminiSetupError(f"Invalid {SPEND_CAP_ENV_VAR}: {raw!r}") from None
+    if cap <= 0:
+        raise GeminiSetupError(f"{SPEND_CAP_ENV_VAR} must be positive, got {cap}")
+    return cap
+
+
+def reset_metered_spend() -> None:
+    """Reset the in-process metered spend counter (used by tests and new capped runs)."""
+    global _metered_spend_usd
+    with _METERED_SPEND_LOCK:
+        _metered_spend_usd = 0.0
+
+
+def _check_metered_budget() -> None:
+    cap = _metered_spend_cap_usd()
+    with _METERED_SPEND_LOCK:
+        if _metered_spend_usd >= cap:
+            raise RuntimeError(
+                f"spend_cap: metered Gemini spend (${_metered_spend_usd:.2f}) reached cap (${cap:.2f})"
+            )
+
+
+def _record_metered_spend(cost_usd: float) -> None:
+    global _metered_spend_usd
+    if cost_usd > 0:
+        with _METERED_SPEND_LOCK:
+            _metered_spend_usd += cost_usd
+
+
+def _agy_model_id(model: str) -> str:
+    return _AGY_MODEL_MAP.get(model, model)
+
+
+def call_agy_transport(
+    prompt: str,
+    *,
+    system_prompt: str | None,
+    model: str,
+    timeout_seconds: int,
+    image_paths: list[Path],
+    requires_web: bool,
+    additional_dirs: list[str] | None = None,
+) -> TransportResult:
+    """Call Gemini via the subscription-backed Antigravity CLI (`agy -p`)."""
+    return _call_agy_transport(
+        prompt,
+        system_prompt=system_prompt,
+        model=model,
+        timeout_seconds=timeout_seconds,
+        image_paths=image_paths,
+        requires_web=requires_web,
+        additional_dirs=additional_dirs,
+    )
+
+
+def _call_agy_transport(
+    prompt: str,
+    *,
+    system_prompt: str | None,
+    model: str,
+    timeout_seconds: int,
+    image_paths: list[Path],
+    requires_web: bool,
+    additional_dirs: list[str] | None = None,
+) -> TransportResult:
+    """Call Gemini via the subscription-backed Antigravity CLI (`agy -p`).
+
+    Runs answer-only in an isolated empty temp directory with `DROP_ENV` stripped
+    so AI Studio / metered API credits are never touched.
+    """
+    binary = shutil.which("agy")
+    if binary is None:
+        raise RuntimeError(
+            "Antigravity CLI ('agy') not found in PATH. Install/sign in to Antigravity "
+            "or route via Claude subscription."
+        )
+
+    for image_path in image_paths:
+        if not image_path.is_file():
+            raise FileNotFoundError(f"Image attachment not found: {image_path}")
+
+    body = _combine_prompts(system_prompt, prompt)
+    if requires_web:
+        body = (
+            "Use web search only for public-source research needed to answer the request. "
+            "Never put confidential deal terms, private metrics, or non-public material "
+            "into a search query.\n\n" + body
+        )
+
+    agy_model = _agy_model_id(model)
+    argv: list[str] = [
+        binary,
+        "--model",
+        agy_model,
+        "--output-format",
+        "json",
+        "--disable-slash-commands",
+        "--print-timeout",
+        f"{timeout_seconds}s",
+    ]
+    extra_dirs: list[str] = []
+    for d in additional_dirs or []:
+        if d and d not in extra_dirs:
+            extra_dirs.append(d)
+    for image_path in image_paths:
+        parent = str(image_path.parent)
+        if parent not in extra_dirs:
+            extra_dirs.append(parent)
+    for d in extra_dirs:
+        argv.extend(["--add-dir", d])
+    argv.extend(["-p", body])
+
+    with tempfile.TemporaryDirectory(prefix="angel_agy_", ignore_cleanup_errors=True) as cwd:
+        try:
+            completed = subprocess.run(
+                argv,
+                cwd=cwd,
+                env=_subscription_env(),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=timeout_seconds + 30,
+            )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"agy timeout after {timeout_seconds}s for {agy_model}") from None
+
+    stdout = completed.stdout.strip()
+    stderr = completed.stderr.strip()
+    if completed.returncode != 0:
+        combined = f"{stdout}\n{stderr}".lower()
+        if any(marker in combined for marker in _QUOTA_MARKERS):
+            raise RuntimeError(f"agy quota exhausted for {agy_model}")
+        raise RuntimeError(
+            f"agy exited with code {completed.returncode} for {agy_model}: {redact(stderr[:200])}"
+        )
+
+    try:
+        envelope: object = json.loads(stdout)
+    except json.JSONDecodeError:
+        # Some agy errors emit prefix lines before JSON; attempt final JSON object extraction.
+        start, end = stdout.find("{"), stdout.rfind("}")
+        if 0 <= start < end:
+            envelope = json.loads(stdout[start : end + 1])
+        else:
+            raise RuntimeError(f"agy returned non-JSON output for {agy_model}") from None
+
+    if not isinstance(envelope, dict):
+        raise RuntimeError(f"agy returned unexpected JSON type for {agy_model}")
+    data = cast("dict[str, Any]", envelope)
+    if str(data.get("status", "")).upper() != "SUCCESS":
+        raise RuntimeError(f"agy status={data.get('status')} for {agy_model}")
+    raw_resp = data.get("response")
+    text = raw_resp.strip() if isinstance(raw_resp, str) else ""
+    if not text:
+        raise RuntimeError(f"agy returned empty response for {agy_model}")
+
+    usage = data.get("usage")
+    usage_dict = cast("dict[str, Any]", usage) if isinstance(usage, dict) else {}
+    return TransportResult(
+        text=text,
+        input_tokens=_safe_int(usage_dict.get("input_tokens")),
+        cached_input_tokens=_safe_int(usage_dict.get("cache_read_tokens")),
+        output_tokens=_safe_int(usage_dict.get("output_tokens")),
+        reasoning_output_tokens=_safe_int(usage_dict.get("thinking_tokens")),
+    )
+
+
+def _dispatch_gemini_backend(
+    prompt: str,
+    *,
+    system_prompt: str | None,
+    model: str,
+    timeout_seconds: int,
+    image_paths: list[Path],
+    requires_web: bool,
+    additional_dirs: list[str] | None = None,
+) -> tuple[str, TransportResult]:
+    """Route Gemini through Antigravity subscription (`agy -p`) by default.
+
+    Metered AI Studio (`_call_gemini_transport`) is strictly opt-in via
+    `ANGEL_MEMOS_ALLOW_METERED_GEMINI=1` + `ANGEL_MEMOS_SPEND_CAP_USD`.
+    """
+    if is_metered_gemini_enabled():
+        _check_metered_budget()
+        res = _call_gemini_transport(
+            prompt,
+            system_prompt=system_prompt,
+            model=model,
+            timeout_seconds=timeout_seconds,
+            image_paths=image_paths,
+            requires_web=requires_web,
+        )
+        prices = _PUBLIC_PRICES_USD_PER_MTOK.get(model, (3.0, 15.0))
+        uncached = max(0, res.input_tokens - res.cached_input_tokens)
+        cost = (
+            (uncached / 1_000_000) * prices[0]
+            + (res.cached_input_tokens / 1_000_000) * (prices[0] * 0.05)
+            + ((res.output_tokens + res.reasoning_output_tokens) / 1_000_000) * prices[1]
+        )
+        _record_metered_spend(cost)
+        return "metered_api", res
+    return (
+        "subscription_agy",
+        _call_agy_transport(
+            prompt,
+            system_prompt=system_prompt,
+            model=model,
+            timeout_seconds=timeout_seconds,
+            image_paths=image_paths,
+            requires_web=requires_web,
+            additional_dirs=additional_dirs,
+        ),
+    )
+
+
 def call_llm(
     prompt: str,
     *,
@@ -280,6 +613,7 @@ def call_llm(
     run_id = str(uuid.uuid4())
     images = image_paths or []
     full_prompt = _combine_prompts(system_prompt, prompt)
+    gemini_transport_label = "metered_api" if is_metered_gemini_enabled() else "subscription_agy"
 
     def call_gemini_plain(
         _combined: str,
@@ -290,7 +624,7 @@ def call_llm(
         requires_web: bool,
     ) -> TransportResult:
         del _combined
-        return _call_gemini_transport(
+        _, result = _dispatch_gemini_backend(
             prompt,
             system_prompt=system_prompt,
             model=model,
@@ -298,11 +632,12 @@ def call_llm(
             image_paths=image_paths,
             requires_web=requires_web,
         )
+        return result
 
     backend_attempts: dict[str, tuple[str, str, str, Callable[..., TransportResult]]] = {
         "gemini": (
             "google",
-            "metered_api",
+            gemini_transport_label,
             route.gemini_model,
             call_gemini_plain,
         ),
@@ -405,14 +740,16 @@ def extract_structured[T: BaseModel](
             "Return ONLY one valid JSON object matching this schema — no markdown "
             f"code fences and no surrounding prose:\n{schema}"
         )
-        return _call_gemini_transport(
+        _, result = _dispatch_gemini_backend(
             request,
             system_prompt=system_prompt,
             model=route.gemini_model,
             timeout_seconds=timeout_seconds,
             image_paths=images,
             requires_web=route.requires_web,
+            additional_dirs=additional_dirs,
         )
+        return result
 
     def call_claude_structured(current_prompt: str) -> TransportResult:
         return _call_claude_structured_transport(
@@ -425,10 +762,11 @@ def extract_structured[T: BaseModel](
             image_paths=images,
         )
 
+    gemini_transport_label = "metered_api" if is_metered_gemini_enabled() else "subscription_agy"
     backend_providers: dict[str, tuple[str, str, str, Callable[[str], TransportResult]]] = {
         "gemini": (
             "google",
-            "metered_api",
+            gemini_transport_label,
             route.gemini_model,
             call_gemini,
         ),
@@ -732,6 +1070,11 @@ def _call_claude_transport(
     )
 
 
+def agent_instructions_root() -> Path:
+    """Resolve the shared `agent-instructions` repository root."""
+    return _agent_instructions_root()
+
+
 def _agent_instructions_root() -> Path:
     override = os.environ.get(AGENT_INSTRUCTIONS_ROOT_ENV_VAR, "").strip()
     if override:
@@ -788,9 +1131,10 @@ def _fleet_provider_order() -> tuple[str, ...]:
 
 
 def _backends_for_purpose(purpose: Purpose) -> tuple[str, ...]:
-    if purpose in JUDGE_PURPOSES:
-        return JUDGE_ROUTE
-    return _fleet_provider_order()
+    backends = JUDGE_ROUTE if purpose in JUDGE_PURPOSES else _fleet_provider_order()
+    if is_fallback_disabled():
+        return backends[:1]
+    return backends
 
 
 def _ledger_entry(
@@ -840,11 +1184,17 @@ def _ledger_entry(
     )
 
 
-def _append_ledger(entry: _LedgerEntry) -> None:
+_LEDGER_LOCK = threading.Lock()
+
+
+def _append_ledger(entry: LedgerEntry) -> None:
+    recorder = _call_recorder.get()
+    if recorder is not None:
+        recorder.append(entry)
     configured = os.environ.get("ANGEL_MEMOS_LLM_LEDGER", "").strip()
     path = Path(configured) if configured else Path.home() / ".angel-memos" / "llm_calls.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
+    with _LEDGER_LOCK, path.open("a", encoding="utf-8") as handle:
         handle.write(entry.model_dump_json() + "\n")
 
 
