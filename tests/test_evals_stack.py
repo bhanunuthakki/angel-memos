@@ -746,3 +746,16 @@ def test_golden_decision_clarity_fixture_is_valid_json() -> None:
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["purpose"] == "decision_clarity"
     assert len(data["cases"]) >= 5
+
+
+def test_resolved_judge_model_fails_loudly_when_policy_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+
+    from angel_memos.evals import judge as judge_mod
+
+    monkeypatch.delitem(sys.modules, "_angel_memos_shared_llm_policy", raising=False)
+    monkeypatch.setenv("AGENT_INSTRUCTIONS_HOME", str(tmp_path / "missing"))
+    with pytest.raises(FileNotFoundError):
+        judge_mod.resolved_judge_model()

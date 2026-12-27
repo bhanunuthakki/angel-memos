@@ -47,18 +47,20 @@ def _load_shared_snippet(module_key: str, filename: str) -> Any:
 
 
 def resolved_judge_model() -> str:
-    """Resolve the pinned advisory judge model from `agent-instructions/config/judge_route.json`."""
-    try:
-        policy_mod = _load_shared_snippet("_angel_memos_shared_llm_policy", "llm_policy.py")
-        loader = getattr(policy_mod, "load_advisory_judge_route", None)
-        if callable(loader):
-            route = loader()
-            model = getattr(route, "model", None)
-            if isinstance(model, str) and model:
-                return model
-    except Exception:
-        pass
-    return DEFAULT_JUDGE_MODEL
+    """Resolve the pinned advisory judge model from `agent-instructions/config/judge_route.json`.
+
+    Fails loudly if the shared policy module or judge route cannot be loaded —
+    never silently substitutes a different judge model.
+    """
+    policy_mod = _load_shared_snippet("_angel_memos_shared_llm_policy", "llm_policy.py")
+    loader = getattr(policy_mod, "load_advisory_judge_route", None)
+    if not callable(loader):
+        raise RuntimeError("Shared llm_policy.py is missing load_advisory_judge_route()")
+    route = loader()
+    model = getattr(route, "model", None)
+    if not isinstance(model, str) or not model.strip():
+        raise RuntimeError("Advisory judge route did not return a valid model name")
+    return model.strip()
 
 
 def make_opus_judge(
