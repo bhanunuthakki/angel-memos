@@ -17,16 +17,10 @@ from __future__ import annotations
 import base64
 import contextlib
 import contextvars
-import hashlib
-import importlib.util
 import json
 import logging
 import os
 import re
-import shutil
-import subprocess
-import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -34,8 +28,19 @@ from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
+from fleetllm import (
+    DROP_ENV as DROP_ENV,
+)
+from fleetllm import (
+    LLMError,
+    agy_cli,
+    child_env,
+    extract_json,
+    load_policy,
+    sha256_text,
+)
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from angel_memos.claude_cli import call_claude
@@ -49,20 +54,7 @@ AGENT_INSTRUCTIONS_ROOT_ENV_VAR = "AGENT_INSTRUCTIONS_HOME"
 DISABLE_FALLBACK_ENV_VAR = "ANGEL_MEMOS_DISABLE_FALLBACK"
 ALLOW_METERED_GEMINI_ENV_VAR = "ANGEL_MEMOS_ALLOW_METERED_GEMINI"
 SPEND_CAP_ENV_VAR = "ANGEL_MEMOS_SPEND_CAP_USD"
-
-# Mirror earnings-summary/src/kernel/llm.py:DROP_ENV — stripped from every
-# subscription CLI child environment so ambient keys can never trigger metered billing.
-DROP_ENV: tuple[str, ...] = (
-    "FMP_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "OPENROUTER_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "CLAUDE_API_KEY",
-    "OPENAI_API_KEY",
-    "CODEX_API_KEY",
-)
+_SNAPSHOT_CONFIG_DIR = Path(__file__).resolve().parent / "config"
 
 _AGY_MODEL_MAP: dict[str, str] = {
     "gemini-4-neon": "gemini-4-neon-high",
@@ -70,16 +62,6 @@ _AGY_MODEL_MAP: dict[str, str] = {
     "gemini-4-carbon": "gemini-4-carbon-high",
     "gemini-4-argon": "gemini-4-carbon-high",
 }
-
-_QUOTA_MARKERS: tuple[str, ...] = (
-    "usage limit",
-    "limit will reset",
-    "weekly limit",
-    "5-hour limit",
-    "out of extra usage",
-    "quota",
-    "rate limit",
-)
 
 _METERED_SPEND_LOCK = threading.Lock()
 _metered_spend_usd: float = 0.0
@@ -355,9 +337,7 @@ def record_llm_calls() -> Generator[list[LedgerEntry]]:
 
 def subscription_env() -> dict[str, str]:
     """Child environment for subscription CLIs (`agy`, `claude`): strip all API keys."""
-    env = {k: v for k, v in os.environ.items() if k not in DROP_ENV}
-    env.pop("ANTHROPIC_BASE_URL", None)
-    return env
+    return child_env()
 
 
 _subscription_env = subscription_env
@@ -443,18 +423,7 @@ def _call_agy_transport(
     requires_web: bool,
     additional_dirs: list[str] | None = None,
 ) -> TransportResult:
-    """Call Gemini via the subscription-backed Antigravity CLI (`agy -p`).
-
-    Runs answer-only in an isolated empty temp directory with `DROP_ENV` stripped
-    so AI Studio / metered API credits are never touched.
-    """
-    binary = shutil.which("agy")
-    if binary is None:
-        raise RuntimeError(
-            "Antigravity CLI ('agy') not found in PATH. Install/sign in to Antigravity "
-            "or route via Claude subscription."
-        )
-
+    """Call Gemini via the shared subscription ``fleetllm.agy_cli`` transport."""
     for image_path in image_paths:
         if not image_path.is_file():
             raise FileNotFoundError(f"Image attachment not found: {image_path}")
@@ -468,82 +437,28 @@ def _call_agy_transport(
         )
 
     agy_model = _agy_model_id(model)
-    argv: list[str] = [
-        binary,
-        "--model",
-        agy_model,
-        "--output-format",
-        "json",
-        "--disable-slash-commands",
-        "--print-timeout",
-        f"{timeout_seconds}s",
-    ]
-    extra_dirs: list[str] = []
-    for d in additional_dirs or []:
-        if d and d not in extra_dirs:
-            extra_dirs.append(d)
+    extra_dirs: list[str] = [d for d in (additional_dirs or []) if d]
     for image_path in image_paths:
         parent = str(image_path.parent)
         if parent not in extra_dirs:
             extra_dirs.append(parent)
-    for d in extra_dirs:
-        argv.extend(["--add-dir", d])
-    argv.extend(["-p", body])
-
-    with tempfile.TemporaryDirectory(prefix="angel_agy_", ignore_cleanup_errors=True) as cwd:
-        try:
-            completed = subprocess.run(
-                argv,
-                cwd=cwd,
-                env=_subscription_env(),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-                timeout=timeout_seconds + 30,
-            )
-        except subprocess.TimeoutExpired:
-            raise RuntimeError(f"agy timeout after {timeout_seconds}s for {agy_model}") from None
-
-    stdout = completed.stdout.strip()
-    stderr = completed.stderr.strip()
-    if completed.returncode != 0:
-        combined = f"{stdout}\n{stderr}".lower()
-        if any(marker in combined for marker in _QUOTA_MARKERS):
-            raise RuntimeError(f"agy quota exhausted for {agy_model}")
-        raise RuntimeError(
-            f"agy exited with code {completed.returncode} for {agy_model}: {redact(stderr[:200])}"
-        )
 
     try:
-        envelope: object = json.loads(stdout)
-    except json.JSONDecodeError:
-        # Some agy errors emit prefix lines before JSON; attempt final JSON object extraction.
-        start, end = stdout.find("{"), stdout.rfind("}")
-        if 0 <= start < end:
-            envelope = json.loads(stdout[start : end + 1])
-        else:
-            raise RuntimeError(f"agy returned non-JSON output for {agy_model}") from None
+        comp = agy_cli.complete(
+            body,
+            model=agy_model,
+            timeout_s=timeout_seconds,
+            add_dirs=extra_dirs,
+        )
+    except LLMError as exc:
+        raise RuntimeError(f"agy {exc.reason.value} for {agy_model}") from None
 
-    if not isinstance(envelope, dict):
-        raise RuntimeError(f"agy returned unexpected JSON type for {agy_model}")
-    data = cast("dict[str, Any]", envelope)
-    if str(data.get("status", "")).upper() != "SUCCESS":
-        raise RuntimeError(f"agy status={data.get('status')} for {agy_model}")
-    raw_resp = data.get("response")
-    text = raw_resp.strip() if isinstance(raw_resp, str) else ""
-    if not text:
-        raise RuntimeError(f"agy returned empty response for {agy_model}")
-
-    usage = data.get("usage")
-    usage_dict = cast("dict[str, Any]", usage) if isinstance(usage, dict) else {}
     return TransportResult(
-        text=text,
-        input_tokens=_safe_int(usage_dict.get("input_tokens")),
-        cached_input_tokens=_safe_int(usage_dict.get("cache_read_tokens")),
-        output_tokens=_safe_int(usage_dict.get("output_tokens")),
-        reasoning_output_tokens=_safe_int(usage_dict.get("thinking_tokens")),
+        text=comp.text,
+        input_tokens=comp.input_tokens or 0,
+        cached_input_tokens=comp.cached_input_tokens or 0,
+        output_tokens=comp.output_tokens or 0,
+        reasoning_output_tokens=comp.reasoning_output_tokens or 0,
     )
 
 
@@ -1089,42 +1004,37 @@ def _agent_instructions_root() -> Path:
     )
 
 
-def _load_llm_policy_module() -> Any:
-    module_name = "_angel_memos_llm_policy"
-    existing = sys.modules.get(module_name)
-    if existing is None:
-        path = _agent_instructions_root() / "snippets" / "llm_policy.py"
-        spec = importlib.util.spec_from_file_location(module_name, path)
-        if spec is None or spec.loader is None:
-            raise RuntimeError("could not load the shared fleet LLM policy")
-        loaded = importlib.util.module_from_spec(spec)
-        sys.modules[module_name] = loaded
-        spec.loader.exec_module(loaded)
-        existing = loaded
-    return existing
+def policy_config_path(filename: str) -> Path:
+    """Resolve a fleet policy JSON path: ``AGENT_INSTRUCTIONS_HOME/config`` if set,
+    otherwise the committed standalone snapshot under ``angel_memos/config/``."""
+    override = os.environ.get(AGENT_INSTRUCTIONS_ROOT_ENV_VAR, "").strip()
+    if override:
+        return Path(override) / "config" / filename
+    return _SNAPSHOT_CONFIG_DIR / filename
 
 
 def subscription_backends() -> tuple[str, ...]:
-    """Return the fleet subscription CLI order (used by interactive launchers)."""
-    policy_mod = _load_llm_policy_module()
-    sub_fn = getattr(policy_mod, "subscription_route", None)
-    if not callable(sub_fn):
-        raise RuntimeError("shared fleet LLM policy has an invalid interface")
-    return tuple(
-        getattr(backend, "value", str(backend)) for backend in cast("tuple[object, ...]", sub_fn())
-    )
+    """Return the fleet subscription CLI order via ``fleetllm.policy``."""
+    policy = load_policy(policy_config_path("llm_routing_policy.json"))
+    route = policy.default_application_route
+    primary = os.environ.get(policy.primary_backend_env, route[0]).strip().lower()
+    if primary not in route:
+        raise RuntimeError(
+            f"{policy.primary_backend_env} selects a backend outside the application route."
+        )
+    ordered = (primary, *(b for b in route if b != primary))
+    raw_disable = os.environ.get(policy.fallback_disabled_env, "").strip().lower()
+    if raw_disable in {"1", "true", "yes", "on"}:
+        return ordered[:1]
+    return ordered
 
 
 def _fleet_provider_order() -> tuple[str, ...]:
     """Resolve fleet provider preference (`gemini > claude`) and subscription chain."""
-    policy_mod = _load_llm_policy_module()
-    preferred_fn = getattr(policy_mod, "preferred_provider_order", None)
-    if not callable(preferred_fn):
-        raise RuntimeError("shared fleet LLM policy has an invalid interface")
-    preferred = tuple(str(p) for p in cast("tuple[object, ...]", preferred_fn()))
+    policy = load_policy(policy_config_path("llm_routing_policy.json"))
     sub_backends = subscription_backends()
     ordered: list[str] = []
-    for provider in (*preferred, *sub_backends):
+    for provider in (*policy.preferred_provider_order, *sub_backends):
         if provider in {"gemini", "claude"} and provider not in ordered:
             ordered.append(provider)
     return tuple(ordered) or ("gemini", "claude")
@@ -1222,27 +1132,14 @@ def _repair_prompt(prompt: str, error: ValidationError) -> str:
 
 
 def _extract_json_value(text: str) -> str:
-    stripped = text.strip()
-    if stripped.startswith("```"):
-        first_newline = stripped.find("\n")
-        stripped = (
-            stripped[first_newline + 1 :].strip() if first_newline >= 0 else stripped[3:].strip()
-        )
-    if stripped.endswith("```"):
-        stripped = stripped[:-3].rstrip()
-    starts = [index for opener in ("{", "[") if (index := stripped.find(opener)) >= 0]
-    if not starts:
-        raise RuntimeError("LLM response contained no JSON value")
-    candidate = stripped[min(starts) :]
     try:
-        _value, consumed = json.JSONDecoder().raw_decode(candidate)
-    except json.JSONDecodeError:
-        return candidate
-    return candidate[:consumed]
+        return extract_json(text)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from None
 
 
 def _sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return sha256_text(text)
 
 
 def _estimate_tokens(text: str) -> int:

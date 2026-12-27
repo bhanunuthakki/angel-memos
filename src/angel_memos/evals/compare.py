@@ -19,6 +19,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
 
+from fleetllm.evals import run_dual_order as _fl_run_dual_order
+from fleetllm.evals import wilson_lower_bound as _fl_wilson_lower_bound
 from pydantic import BaseModel, ConfigDict, Field
 
 from angel_memos.evals.capture import default_eval_root
@@ -119,42 +121,17 @@ class CompareVerdict(BaseModel):
 
 
 def wilson_lower_bound(successes: int, n: int, z: float = 1.96) -> float:
-    """95% Wilson score lower bound for binomial proportion `successes / n`."""
-    if n <= 0:
-        return 0.0
-    p = successes / n
-    denom = 1.0 + (z * z) / n
-    center = (p + (z * z) / (2.0 * n)) / denom
-    spread = z * ((p * (1.0 - p) / n + (z * z) / (4.0 * n * n)) ** 0.5) / denom
-    return max(0.0, center - spread)
+    """95% Wilson score lower bound via ``fleetllm.evals.wilson_lower_bound``."""
+    return max(0.0, _fl_wilson_lower_bound(successes, n, z=z))
 
 
-def _judge_once(
-    evidence_text: str,
-    first: str,
-    second: str,
-    judge_fn: JudgeFn,
-) -> Literal["A", "B", "tie"] | None:
-    prompt = (
+def _pairwise_prompt(evidence_text: str, first: str, second: str) -> str:
+    return (
         f"{_PAIRWISE_PROMPT_HEADER}\n"
         f"<evidence>\n{evidence_text[:25_000]}\n</evidence>\n\n"
         f"<response_a>\n{first}\n</response_a>\n\n"
         f"<response_b>\n{second}\n</response_b>\n"
     )
-    try:
-        reply = judge_fn(prompt)
-        start, end = reply.find("{"), reply.rfind("}")
-        if not (0 <= start < end):
-            return None
-        loaded: object = json.loads(reply[start : end + 1])
-    except Exception:
-        return None
-    if not isinstance(loaded, dict):
-        return None
-    winner = cast("dict[str, object]", loaded).get("winner")
-    if winner in {"A", "B", "tie"}:
-        return cast("Literal['A', 'B', 'tie']", winner)
-    return None
 
 
 def _record_order(tally: CompareTally, order: str, winner: str) -> None:
@@ -335,11 +312,16 @@ def run_pairwise_compare(
             )
             continue
 
-        ab = _judge_once(case.evidence_text, case.incumbent_body, case.candidate_body, caller)
-        ba = _judge_once(case.evidence_text, case.candidate_body, case.incumbent_body, caller)
+        def _call_pair(first: str, second: str, *, evidence: str = case.evidence_text) -> str:
+            try:
+                return caller(_pairwise_prompt(evidence, first, second))
+            except Exception as exc:
+                raise ValueError("judge_error") from exc
+
+        outcome = _fl_run_dual_order(_call_pair, case.incumbent_body, case.candidate_body)
         tally.judgments += 2
-        tally.judge_errors += int(ab is None) + int(ba is None)
-        if ab is None or ba is None:
+        tally.judge_errors += outcome.judge_errors
+        if outcome.ab is None or outcome.ba is None:
             tally.cases.append(
                 PairwiseCaseOutcome(
                     case_id=case.case_id,
@@ -349,17 +331,15 @@ def run_pairwise_compare(
             )
             continue
 
-        mapped_ab = {"A": "incumbent", "B": "candidate", "tie": "tie"}[ab]
-        mapped_ba = {"A": "candidate", "B": "incumbent", "tie": "tie"}[ba]
+        mapped_ab = outcome.ab
+        mapped_ba = outcome.ba
         _record_order(tally, "ab", mapped_ab)
         _record_order(tally, "ba", mapped_ba)
         tally.judged += 1
-        same = mapped_ab == mapped_ba
+        same = outcome.agreed
         tally.agreed += int(same)
         # Position disagreement explicitly counts as a tie.
-        effective: Literal["candidate", "incumbent", "tie"] = (
-            cast("Literal['candidate', 'incumbent', 'tie']", mapped_ab) if same else "tie"
-        )
+        effective: Literal["candidate", "incumbent", "tie"] = mapped_ab if same else "tie"
         if effective == "candidate":
             tally.candidate_wins += 1
         elif effective == "incumbent":

@@ -56,28 +56,8 @@ import subprocess
 import sys
 import tempfile
 
+from fleetllm import child_env as _clean_env
 from pydantic import BaseModel, TypeAdapter
-
-# Mirror earnings-summary/src/kernel/llm.py:DROP_ENV so ambient keys never
-# switch the Claude CLI silently to metered billing.
-_DROP_ENV: tuple[str, ...] = (
-    "FMP_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "OPENROUTER_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "CLAUDE_API_KEY",
-    "OPENAI_API_KEY",
-    "CODEX_API_KEY",
-)
-
-
-def _clean_env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in _DROP_ENV}
-    env.pop("ANTHROPIC_BASE_URL", None)
-    return env
-
 
 # Boundary helper: narrows the CLI's JSON envelope (json.loads returns Any)
 # into a typed dict so field access doesn't propagate unknowns.

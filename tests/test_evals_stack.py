@@ -751,11 +751,15 @@ def test_golden_decision_clarity_fixture_is_valid_json() -> None:
 def test_resolved_judge_model_fails_loudly_when_policy_unavailable(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    import sys
+    from fleetllm import PolicyError
 
     from angel_memos.evals import judge as judge_mod
 
-    monkeypatch.delitem(sys.modules, "_angel_memos_shared_llm_policy", raising=False)
+    # Standalone committed snapshot works with AGENT_INSTRUCTIONS_HOME unset.
+    monkeypatch.delenv("AGENT_INSTRUCTIONS_HOME", raising=False)
+    assert judge_mod.resolved_judge_model() == "claude-opus-5-6"
+
+    # Explicit override to a missing/broken path fails loudly via PolicyError.
     monkeypatch.setenv("AGENT_INSTRUCTIONS_HOME", str(tmp_path / "missing"))
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(PolicyError):
         judge_mod.resolved_judge_model()

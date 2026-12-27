@@ -16,7 +16,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
-      - run: uv sync --extra dev
+      - run: uv sync --locked --extra dev
       - run: bash scripts/check_public_tree.sh
       - run: bash scripts/test_public_tree_guard.sh
       - run: uv run pytest -q

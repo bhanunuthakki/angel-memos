@@ -14,11 +14,12 @@ Mirrors `earnings-summary/src/kernel/ownerbar.py`:
 from __future__ import annotations
 
 import json
-import re
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 
+from fleetllm.evals import parse_rubric as _fl_parse_rubric
+from fleetllm.evals import score_reply as _fl_score_reply
 from pydantic import BaseModel, ConfigDict, Field
 
 from angel_memos.diligence import DILIGENCE_HTML_FILENAME, DILIGENCE_JSON_FILENAME
@@ -31,11 +32,6 @@ from angel_memos.scoring import RESEARCH_MEMO_FILENAME, SCORE_JSON_FILENAME, Sco
 
 RUBRICS_DIR = Path(__file__).resolve().parent / "rubrics"
 TASK_CHARS = 30_000
-
-_FACET_RE = re.compile(r"^## Facet: (\w+) \[weight: ([0-9.]+)\]", re.MULTILINE)
-_GATE_RE = re.compile(r"^## Gate: (\w+) \[cap: ([0-9.]+)\]", re.MULTILINE)
-_INCLUDE_RE = re.compile(r"^Include: (\S+)$", re.MULTILINE)
-_THRESHOLD_RE = re.compile(r"Pass threshold: ([0-9.]+)")
 
 GradeStatus = Literal["graded", "gate_refused", "judge_degraded", "no_artifact"]
 
@@ -70,23 +66,15 @@ class GradeResult(BaseModel):
 
 
 def load_rubric(name: str) -> RubricSpec:
-    """Load a rubric markdown file, expanding `Include:` and parsing weights/caps."""
+    """Load a rubric markdown file via ``fleetllm.evals.parse_rubric``."""
     filename = name if name.endswith(".md") else f"{name}.md"
-    raw = (RUBRICS_DIR / filename).read_text(encoding="utf-8")
-    text = _INCLUDE_RE.sub(
-        lambda m: (RUBRICS_DIR / m.group(1)).read_text(encoding="utf-8"),
-        raw,
-    )
-    found = _THRESHOLD_RE.search(text)
-    threshold = float(found.group(1)) if found else 1.0
-    weights = {k: float(w) for k, w in _FACET_RE.findall(text)}
-    caps = {k: float(c) for k, c in _GATE_RE.findall(text)}
+    parsed = _fl_parse_rubric(RUBRICS_DIR / filename)
     return RubricSpec(
         name=filename,
-        text=text,
-        threshold=threshold,
-        weights=weights,
-        caps=caps,
+        text=parsed.text,
+        threshold=parsed.threshold,
+        weights=parsed.weights,
+        caps=parsed.caps,
     )
 
 
@@ -138,14 +126,6 @@ def build_grade_prompt(
     )
 
 
-def _valid_mark(val: object) -> bool:
-    return (
-        not isinstance(val, bool)
-        and isinstance(val, (int, float))
-        and float(val) in {0.0, 0.5, 1.0}
-    )
-
-
 def parse_grade_reply(
     purpose: EvalPurpose,
     company: str,
@@ -155,68 +135,27 @@ def parse_grade_reply(
     include_drafts: bool = False,
     judge_model: str = DEFAULT_JUDGE_MODEL,
 ) -> GradeResult:
-    """Parse judge JSON into a weighted, gate-capped `GradeResult`."""
+    """Parse judge JSON into a weighted, gate-capped `GradeResult` via ``fleetllm.evals``."""
     loaded_bar = bar or load_owner_bar()
-    spec = load_rubric(purpose)
+    filename = purpose if purpose.endswith(".md") else f"{purpose}.md"
+    fl_spec = _fl_parse_rubric(RUBRICS_DIR / filename)
     wanted = [c["id"] for c in _active_checks(purpose, loaded_bar, include_drafts=include_drafts)]
     stamp = datetime.now(UTC).isoformat(timespec="seconds")
-
-    start, end = reply.find("{"), reply.rfind("}")
-    parsed: object = {}
-    if 0 <= start < end:
-        try:
-            parsed = json.loads(reply[start : end + 1])
-        except json.JSONDecodeError:
-            parsed = {}
-    data = cast("dict[str, object]", parsed) if isinstance(parsed, dict) else {}
-    raw_scores = data.get("scores")
-    raw_checks = data.get("checks")
-    marks = cast("dict[str, object]", raw_scores) if isinstance(raw_scores, dict) else {}
-    answers = cast("dict[str, object]", raw_checks) if isinstance(raw_checks, dict) else {}
-    raw_rationale = data.get("rationale")
-    rationale: str | None = raw_rationale if isinstance(raw_rationale, str) else None
-
-    required_score_keys = [*spec.weights, *spec.caps]
-    complete = all(_valid_mark(marks.get(k)) for k in required_score_keys) and all(
-        isinstance(answers.get(k), bool) for k in wanted
-    )
-    if not complete:
-        return GradeResult(
-            status="judge_degraded",
-            purpose=purpose,
-            company=company,
-            rubric=spec.name,
-            bar_version=loaded_bar.version,
-            judge_model=judge_model,
-            recorded_at=stamp,
-            threshold=spec.threshold,
-            score=None,
-            passed=False,
-            missed_checks=None,
-            rationale=rationale,
-        )
-
-    numeric_scores = {k: float(cast("int | float", marks[k])) for k in required_score_keys}
-    total = sum(numeric_scores[k] * w for k, w in spec.weights.items())
-    for gate_name, cap in spec.caps.items():
-        if numeric_scores[gate_name] < 1.0:
-            total = min(total, cap)
-    rounded = round(total, 4)
-    missed = [k for k in wanted if not answers[k]]
+    scored = _fl_score_reply(reply, fl_spec, check_ids=wanted)
     return GradeResult(
-        status="graded",
+        status=scored.status,
         purpose=purpose,
         company=company,
-        rubric=spec.name,
+        rubric=filename,
         bar_version=loaded_bar.version,
         judge_model=judge_model,
         recorded_at=stamp,
-        threshold=spec.threshold,
-        score=rounded,
-        passed=rounded >= spec.threshold,
-        scores=numeric_scores,
-        missed_checks=missed,
-        rationale=rationale,
+        threshold=scored.threshold,
+        score=scored.score,
+        passed=scored.passed,
+        scores=scored.scores if scored.status == "graded" else {},
+        missed_checks=list(scored.missed_checks) if scored.missed_checks is not None else None,
+        rationale=scored.rationale,
     )
 
 

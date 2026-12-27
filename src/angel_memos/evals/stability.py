@@ -15,7 +15,6 @@ variance, and live web-retrieval variance:
 from __future__ import annotations
 
 import json
-import math
 import re
 import shutil
 import sqlite3
@@ -26,6 +25,18 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Literal
 
+from fleetllm.evals.stats import (
+    extreme_flip_count as _fl_extreme_flip_count,
+)
+from fleetllm.evals.stats import (
+    icc_one_way,
+    ordinal_krippendorff_alpha,
+    pairwise_agreement,
+    reason_overlap,
+)
+from fleetllm.evals.stats import (
+    within_group_sd as within_deal_sd,
+)
 from pydantic import BaseModel, ConfigDict, Field
 
 from angel_memos import investors as investors_db
@@ -46,35 +57,6 @@ from angel_memos.triage import parse_diligence_verb
 
 StabilityMode = Literal["synthesis", "extraction", "retrieval"]
 StabilityPhase = Literal["diligence", "score", "both"]
-
-_STOPWORDS: frozenset[str] = frozenset(
-    {
-        "a",
-        "an",
-        "and",
-        "are",
-        "as",
-        "at",
-        "be",
-        "by",
-        "for",
-        "from",
-        "has",
-        "have",
-        "in",
-        "is",
-        "it",
-        "its",
-        "of",
-        "on",
-        "or",
-        "the",
-        "their",
-        "this",
-        "to",
-        "with",
-    }
-)
 
 _ORDINAL_MAP: dict[str, int] = {
     "pass": 0,
@@ -180,149 +162,13 @@ class StabilityReport(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Pure statistical metrics.
+# Pure statistical metrics (delegated to fleetllm.evals.stats).
 # ---------------------------------------------------------------------------
-
-
-def pairwise_agreement(groups: Sequence[Sequence[str]]) -> float | None:
-    """Proportion of within-deal pairs that agree exactly across repeat runs."""
-    agreed = 0
-    total = 0
-    for labels in groups:
-        n = len(labels)
-        for i in range(n):
-            for j in range(i + 1, n):
-                total += 1
-                if labels[i] == labels[j]:
-                    agreed += 1
-    if total == 0:
-        return None
-    return agreed / total
 
 
 def extreme_flip_count(groups: Sequence[Sequence[str]]) -> int:
     """Number of deals exhibiting both an extreme low (`pass`) and extreme high (`go`/`strong_candidate`)."""
-    flips = 0
-    for labels in groups:
-        normalized = {lbl.casefold() for lbl in labels}
-        if (normalized & _EXTREME_LOW) and (normalized & _EXTREME_HIGH):
-            flips += 1
-    return flips
-
-
-def ordinal_krippendorff_alpha(groups: Sequence[Sequence[int]]) -> float | None:
-    """Exact Krippendorff's alpha with ordinal distance across deal × repeat units.
-
-    Returns 1.0 when there is zero observed disagreement and non-degenerate expected
-    disagreement; returns None when fewer than 2 total rated values or zero
-    expected disagreement (all units identical, so chance agreement is undefined).
-    """
-    units = [list(g) for g in groups if len(g) >= 2]
-    if not units:
-        return None
-    all_values = [v for u in units for v in u]
-    n_total = len(all_values)
-    if n_total < 2:
-        return None
-    distinct = sorted(set(all_values))
-    if len(distinct) <= 1:
-        # Degenerate constant output (e.g. always-PASS): chance agreement is 1.0,
-        # so alpha cannot prove discrimination — return 0.0 to prevent false confidence.
-        return 0.0
-
-    counts = {v: all_values.count(v) for v in distinct}
-
-    def delta_sq(a: int, b: int) -> float:
-        if a == b:
-            return 0.0
-        lo, hi = (a, b) if a < b else (b, a)
-        between = sum(counts[v] for v in distinct if lo <= v <= hi)
-        d = between - (counts[lo] + counts[hi]) / 2.0
-        return d * d
-
-    # Observed disagreement Do.
-    do_num = 0.0
-    for u in units:
-        m = len(u)
-        pair_sum = 0.0
-        for i in range(m):
-            for j in range(m):
-                if i != j:
-                    pair_sum += delta_sq(u[i], u[j])
-        do_num += pair_sum / (m - 1)
-    do = do_num / n_total
-
-    # Expected disagreement De.
-    de_num = 0.0
-    for i, vi in enumerate(distinct):
-        for j, vj in enumerate(distinct):
-            if i != j:
-                de_num += counts[vi] * counts[vj] * delta_sq(vi, vj)
-    de = de_num / (n_total * (n_total - 1))
-    if de <= 0:
-        return 0.0
-    return 1.0 - (do / de)
-
-
-def within_deal_sd(groups: Sequence[Sequence[float]]) -> float | None:
-    """Pooled within-deal standard deviation across repeated score runs."""
-    ss_within = 0.0
-    df = 0
-    for vals in groups:
-        if len(vals) < 2:
-            continue
-        mean = sum(vals) / len(vals)
-        ss_within += sum((x - mean) ** 2 for x in vals)
-        df += len(vals) - 1
-    if df == 0:
-        return None
-    return math.sqrt(ss_within / df)
-
-
-def icc_one_way(groups: Sequence[Sequence[float]]) -> float | None:
-    """One-way random-effects ICC(1,1) across deals with >=2 repeat runs."""
-    valid = [list(g) for g in groups if len(g) >= 2]
-    n_deals = len(valid)
-    if n_deals < 2:
-        return None
-    k_vals = [len(g) for g in valid]
-    n_total = sum(k_vals)
-    grand_mean = sum(x for g in valid for x in g) / n_total
-
-    ss_between = sum(len(g) * ((sum(g) / len(g) - grand_mean) ** 2) for g in valid)
-    ss_within = sum(sum((x - (sum(g) / len(g))) ** 2 for x in g) for g in valid)
-
-    msb = ss_between / (n_deals - 1)
-    msw = ss_within / (n_total - n_deals)
-
-    # Effective group size k0 for balanced or slightly unbalanced designs.
-    k0 = (n_total - sum(k * k for k in k_vals) / n_total) / (n_deals - 1)
-    denom = msb + (k0 - 1.0) * msw
-    if denom <= 0:
-        return 0.0
-    return (msb - msw) / denom
-
-
-def _reason_tokens(items: Sequence[str]) -> frozenset[str]:
-    text = " ".join(items)
-    tokens = re.findall(r"[a-z0-9]+", text.casefold())
-    return frozenset(t for t in tokens if len(t) > 2 and t not in _STOPWORDS)
-
-
-def reason_overlap(groups: Sequence[Sequence[Sequence[str]]]) -> float | None:
-    """Mean pairwise Jaccard overlap of top-3 reason tokens across repeat runs."""
-    overlaps: list[float] = []
-    for runs in groups:
-        token_sets = [_reason_tokens(r[:3]) for r in runs if r]
-        for i in range(len(token_sets)):
-            for j in range(i + 1, len(token_sets)):
-                union = token_sets[i] | token_sets[j]
-                if not union:
-                    continue
-                overlaps.append(len(token_sets[i] & token_sets[j]) / len(union))
-    if not overlaps:
-        return None
-    return sum(overlaps) / len(overlaps)
+    return _fl_extreme_flip_count(groups, low=_EXTREME_LOW, high=_EXTREME_HIGH)
 
 
 def evaluate_stability_rows(

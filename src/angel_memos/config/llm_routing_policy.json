@@ -1,0 +1,31 @@
+{
+  "$schema": "internal://llm-routing-policy/v1",
+  "schema_version": 1,
+  "default_application_route": [
+    "claude"
+  ],
+  "allowed_subscription_backends": [
+    "claude"
+  ],
+  "disabled_backends": [
+    "codex"
+  ],
+  "preferred_provider_order": [
+    "gemini",
+    "claude"
+  ],
+  "role_defaults": {
+    "driver": "gemini-4-neon",
+    "workhorse": "gemini-4-hydrogen",
+    "external_family": "claude"
+  },
+  "canonical_environment": {
+    "instructions_home": "AGENT_INSTRUCTIONS_HOME",
+    "primary_subscription_backend": "LLM_PRIMARY_SUBSCRIPTION_BACKEND",
+    "subscription_fallback_disabled": "LLM_SUBSCRIPTION_FALLBACK_DISABLED"
+  },
+  "workload_classes": {
+    "application": "fleet_default",
+    "judge": "explicit_registration_required"
+  }
+}
