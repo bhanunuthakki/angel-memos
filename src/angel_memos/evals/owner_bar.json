@@ -1,0 +1,129 @@
+{
+  "about": "The owner's bar for angel-memos research and triage reports. Mirrors earnings-summary/src/kernel/evals/owner_bar.json: every check must come from a real judgment the owner made (never model-invented checks). Draft entries below were harvested verbatim from the owner's minimal-AI private investing log (anonymized to keep this public repo free of deal names) and await owner confirmation or edits.",
+  "version": 1,
+  "policy": {
+    "judge_model": "claude-opus-5-6",
+    "judge_transport": "claude_cli_subscription",
+    "power_law_fn_fp_ratio": "8:1 to 10:1 (target >=95% recall on deals worth looking at)",
+    "borderline_semantics": {
+      "look_if": [
+        "any core factor >= 75",
+        "Tier-S or Tier-A founder spike",
+        "Tier-A lead conviction",
+        "diligence verdict starts with GO",
+        "composite score within 3 points of Consider (>= 52.0)"
+      ],
+      "unresolved_if": [
+        "deck_missing or low evidence coverage",
+        "high within-run judge spread or split diligence vote"
+      ],
+      "pass_if": "flatly mediocre with adequate evidence and no spike"
+    }
+  },
+  "purposes": {
+    "quick_with_deck": {
+      "artifacts": ["diligence_topics.json", "score_report.json"],
+      "reference": null
+    },
+    "quick_deckless": {
+      "artifacts": ["diligence_topics.json", "score_report.json"],
+      "reference": null
+    },
+    "deep_dive": {
+      "artifacts": ["research_memo.md", "score_report.json"],
+      "reference": null
+    }
+  },
+  "checks": [
+    {
+      "id": "prior_company_outcome_reality",
+      "purposes": ["quick_with_deck", "quick_deckless", "deep_dive"],
+      "question": "Does the report verify how the founders' prior companies actually performed (including layoffs, markdowns, shut downs, or Glassdoor/product reviews) rather than crediting brand names or past exits at face value?",
+      "owner_said": "Awful Glassdoor review which might be because of the shut down / layoffs; CEO's prior company sold ... now down sharply from peak — doesn't inspire confidence.",
+      "said_on": "2026-12-26",
+      "source": "private_angel_log_minimal_ai",
+      "status": "draft"
+    },
+    {
+      "id": "category_base_rate_theres_a_reason",
+      "purposes": ["quick_with_deck", "quick_deckless", "deep_dive"],
+      "question": "When a category has historically destroyed capital or produced low-multiple outcomes, does the report explicitly confront why ('there's a reason') and test what makes this specific company's unit economics or localization different?",
+      "owner_said": "There's a reason: ... have largely shat the bed (i.e. not good returns on capital), but if anyone could do it, these guys could (unit economics make sense on a high level).",
+      "said_on": "2026-12-26",
+      "source": "private_angel_log_minimal_ai",
+      "status": "draft"
+    },
+    {
+      "id": "net_return_hurdle_vs_public",
+      "purposes": ["quick_with_deck", "quick_deckless", "deep_dive"],
+      "question": "Does the report compute net return math after fees, carry, dilution, and multiple compression and explicitly test whether the risk-adjusted payoff beats public-market alternatives?",
+      "owner_said": "Not much more compelling than public markets ... Likely possible to capture upside with significantly more information when it becomes public company.",
+      "said_on": "2026-12-26",
+      "source": "private_angel_log_minimal_ai",
+      "status": "draft"
+    },
+    {
+      "id": "capped_outcome_ceiling_check",
+      "purposes": ["quick_with_deck", "quick_deckless", "deep_dive"],
+      "question": "Does the report separate venture-scale power-law upside from a capped-outcome or 'glorified CRM' business whose realistic exit is a low-$100Ms strategic acquisition?",
+      "owner_said": "Seems like a glorified CRM, might not get a scaled company multiple ... Most likely success case just seems like a low $100s of millions acquisition.",
+      "said_on": "2026-12-26",
+      "source": "private_angel_log_minimal_ai",
+      "status": "draft"
+    },
+    {
+      "id": "balance_sheet_and_act_ii_financing",
+      "purposes": ["quick_with_deck", "quick_deckless", "deep_dive"],
+      "question": "For capital-intensive, hardware, climate, or fintech deals, does the report test whether the team has the financing sophistication to avoid balance-sheet/commodity risk and fund Act II capex?",
+      "owner_said": "Exposure to energy prices — significant balance sheet risk; do they have the sophistication to raise the right financing instead of accumulating balance sheet risk?",
+      "said_on": "2026-12-26",
+      "source": "private_angel_log_minimal_ai",
+      "status": "draft"
+    },
+    {
+      "id": "buyer_incentive_and_gtm_friction",
+      "purposes": ["quick_with_deck", "quick_deckless", "deep_dive"],
+      "question": "Does the report test concrete buyer incentives and rip-and-replace or supply-onboarding friction rather than assuming adoption from a large top-down TAM?",
+      "owner_said": "No real incentive for buyers to use ... rip & replace is difficult — how will they build the book?",
+      "said_on": "2026-12-26",
+      "source": "private_angel_log_minimal_ai",
+      "status": "draft"
+    },
+    {
+      "id": "public_customer_product_reviews",
+      "purposes": ["quick_with_deck", "quick_deckless", "deep_dive"],
+      "question": "When the product or employer has public customer/employee footprints (G2, Glassdoor, retail/app ratings), does the report check them for retention or quality red flags?",
+      "owner_said": "G2 and other reviews seems pretty mixed; Glassdoor is mixed 3s; product ratings in the 3.5 to 4 star range — might not have retention after initial curiosity.",
+      "said_on": "2026-12-26",
+      "source": "private_angel_log_minimal_ai",
+      "status": "draft"
+    },
+    {
+      "id": "stage_and_entry_price_fit",
+      "purposes": ["quick_with_deck", "quick_deckless", "deep_dive"],
+      "question": "Does the report flag entry-stage and valuation fit against the owner's core mandate (pre-money <$30M seed/Seed+/early A, or an explicit breakout inflection justifying later-stage entry)?",
+      "owner_said": "Pre-money <$30M (i.e. Seed, Seed+, some Series A) ... Outside ideal stage range — we want seed stage team based macro bets.",
+      "said_on": "2026-12-26",
+      "source": "private_angel_log_minimal_ai",
+      "status": "draft"
+    },
+    {
+      "id": "bounded_gap_and_wait_for_proof",
+      "purposes": ["quick_with_deck", "quick_deckless", "deep_dive"],
+      "question": "When key unit-economics, GTM, or deck proof is missing, does the report state the gap once concisely, still reason with available evidence, and name the specific proof point worth waiting for?",
+      "owner_said": "Limited info on GTM, progress, manufacturing advantage ... Effectively okay to leave some upside on the table for more proof points.",
+      "said_on": "2026-12-26",
+      "source": "private_angel_log_minimal_ai",
+      "status": "draft"
+    },
+    {
+      "id": "spiky_upside_preserved",
+      "purposes": ["quick_with_deck", "quick_deckless"],
+      "question": "When a deal has one genuine outlier strength (step-change tech, rare founder-problem fit, or Tier-A super-pro-rata conviction) alongside early-stage flaws, does the report surface that spike clearly instead of averaging it away?",
+      "owner_said": "angel investments are going to be a power law game.",
+      "said_on": "2026-12-26",
+      "source": "owner_eval_alignment",
+      "status": "draft"
+    }
+  ]
+}

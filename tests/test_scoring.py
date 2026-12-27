@@ -114,10 +114,10 @@ def test_v2_2_weights_match_decision_rubric_and_sum_to_one() -> None:
     assert abs(sum(V2_WEIGHTS.values()) - 1.0) < 1e-9
 
 
-def test_comp_free_v2_2_is_the_default_runtime_rubric() -> None:
+def test_comp_free_v2_3_is_the_default_runtime_rubric() -> None:
     default = signature(run_score_phase).parameters["rubric_version"].default
 
-    assert default is RubricVersion.V2_2
+    assert default is RubricVersion.V2_3
 
 
 def test_v2_1_weights_remain_available_for_historical_reports() -> None:
@@ -150,6 +150,7 @@ def test_only_historical_rubrics_load_comparable_research() -> None:
     assert rubric_uses_comparable_research(RubricVersion.V2) is True
     assert rubric_uses_comparable_research(RubricVersion.V2_1) is False
     assert rubric_uses_comparable_research(RubricVersion.V2_2) is False
+    assert rubric_uses_comparable_research(RubricVersion.V2_3) is False
 
 
 def test_factor_score_rejects_out_of_range() -> None:

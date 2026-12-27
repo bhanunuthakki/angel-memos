@@ -1,30 +1,46 @@
-"""Governed, provider-neutral application-LLM entry point.
+"""Governed, subscription-first application-LLM entry point.
 
-Synced with earnings-summary's Gemini-first + Claude-fallback architecture and
-governed by agent-instructions' fleet routing policy (`preferred_provider_order`
-and `subscription_route`). Private prompts and responses are represented in the
-ledger only by SHA-256 hashes.
+Aligned directly with `earnings-summary/src/kernel/llm.py` and `directives/llm_calls.md`:
+  - Subscription CLIs are the ONLY automatic path (`agy -p` for Gemini models,
+    `claude -p` for Claude models). Both run in isolated temporary directories
+    with all provider API keys stripped (`DROP_ENV`) so ambient credentials can
+    never silently switch a call to metered billing.
+  - Metered Gemini Developer API (`GEMINI_API_KEY`) is HARD-DISABLED by default.
+    It runs only when explicitly opted in via `ANGEL_MEMOS_ALLOW_METERED_GEMINI=1`
+    with a positive `ANGEL_MEMOS_SPEND_CAP_USD` cap, stopping immediately once
+    the cap is reached.
+  - Private prompts and responses are represented in the ledger only by SHA-256 hashes.
 """
 
 from __future__ import annotations
 
 import base64
 import contextlib
-import hashlib
-import importlib.util
+import contextvars
 import json
 import logging
 import os
 import re
-import sys
+import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
+from fleetllm import (
+    DROP_ENV as DROP_ENV,
+)
+from fleetllm import (
+    LLMError,
+    agy_cli,
+    child_env,
+    extract_json,
+    load_policy,
+    sha256_text,
+)
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from angel_memos.claude_cli import call_claude
@@ -35,6 +51,27 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT_SECONDS = 600
 AGENT_INSTRUCTIONS_ROOT_ENV_VAR = "AGENT_INSTRUCTIONS_HOME"
+DISABLE_FALLBACK_ENV_VAR = "ANGEL_MEMOS_DISABLE_FALLBACK"
+ALLOW_METERED_GEMINI_ENV_VAR = "ANGEL_MEMOS_ALLOW_METERED_GEMINI"
+SPEND_CAP_ENV_VAR = "ANGEL_MEMOS_SPEND_CAP_USD"
+_SNAPSHOT_CONFIG_DIR = Path(__file__).resolve().parent / "config"
+
+_AGY_MODEL_MAP: dict[str, str] = {
+    "gemini-4-neon": "gemini-4-neon-high",
+    "gemini-4-hydrogen": "gemini-4-hydrogen-medium",
+    "gemini-4-carbon": "gemini-4-carbon-high",
+    "gemini-4-argon": "gemini-4-carbon-high",
+}
+
+_METERED_SPEND_LOCK = threading.Lock()
+_metered_spend_usd: float = 0.0
+
+_fallback_disabled: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_angel_memos_fallback_disabled", default=False
+)
+_call_recorder: contextvars.ContextVar[list[LedgerEntry] | None] = contextvars.ContextVar(
+    "_angel_memos_call_recorder", default=None
+)
 
 # Inline base64 requests on Gemini Interactions cap at 20 MB total payload.
 # Keep a generous margin for prompt text and base64 (~33%) overhead; larger
@@ -51,7 +88,7 @@ _AUTH_ERROR_MARKERS = (
 
 GEMINI_WORKHORSE_MODEL = "gemini-4-hydrogen"
 GEMINI_DRIVER_MODEL = "gemini-4-neon"
-CLAUDE_FALLBACK_MODEL = "claude-opus-4-7"
+CLAUDE_FALLBACK_MODEL = "claude-opus-5-6"
 
 
 class Purpose(StrEnum):
@@ -220,13 +257,16 @@ MODEL_ROUTES: dict[Purpose, ModelRoute] = {
 }
 
 # Public API list prices ($/MTok input, output) verified against
-# agent-instructions/procedures/model-frontier.REFERENCE.md (2026-11-25).
+# agent-instructions/antigravity/skills/llm-ops/llm-ops.REFERENCE.md (2026-12-25).
 _PUBLIC_PRICES_USD_PER_MTOK: dict[str, tuple[float, float]] = {
     "gemini-4-hydrogen": (1.50, 7.50),
     "gemini-4-neon": (3.00, 15.00),
-    "gemini-4-carbon": (2.00, 10.00),
-    "gemini-4-argon": (2.00, 10.00),
+    "gemini-4-carbon": (4.00, 20.00),
+    "gemini-4-argon": (4.00, 20.00),
     "gemini-3.5-flash-lite": (0.30, 2.50),
+    "claude-sonnet-5-6": (2.00, 10.00),
+    "claude-opus-5-5": (4.00, 20.00),
+    "claude-opus-5-6": (4.00, 20.00),
     "claude-opus-4-7": (5.00, 25.00),
     "claude-opus-4-8": (5.00, 25.00),
 }
@@ -240,7 +280,7 @@ class GeminiSetupError(RuntimeError):
     """Gemini Developer API credentials are missing or rejected."""
 
 
-class _LedgerEntry(BaseModel):
+class LedgerEntry(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     run_id: str
@@ -262,6 +302,214 @@ class _LedgerEntry(BaseModel):
     response_sha256: str | None = None
 
 
+_LedgerEntry = LedgerEntry
+
+
+def is_fallback_disabled() -> bool:
+    """True when eval mode disables cross-provider fallback."""
+    if _fallback_disabled.get():
+        return True
+    raw = os.environ.get(DISABLE_FALLBACK_ENV_VAR, "").strip().casefold()
+    return raw in {"1", "true", "yes", "on"}
+
+
+@contextlib.contextmanager
+def disable_fallback() -> Generator[None]:
+    """Eval-only guard: turn primary-transport failure into an error instead of
+    silently falling back to a different model family."""
+    token = _fallback_disabled.set(True)
+    try:
+        yield
+    finally:
+        _fallback_disabled.reset(token)
+
+
+@contextlib.contextmanager
+def record_llm_calls() -> Generator[list[LedgerEntry]]:
+    """Capture every `LedgerEntry` logged within this block for manifest/eval use."""
+    captured: list[LedgerEntry] = []
+    token = _call_recorder.set(captured)
+    try:
+        yield captured
+    finally:
+        _call_recorder.reset(token)
+
+
+def subscription_env() -> dict[str, str]:
+    """Child environment for subscription CLIs (`agy`, `claude`): strip all API keys."""
+    return child_env()
+
+
+_subscription_env = subscription_env
+
+
+def is_metered_gemini_enabled() -> bool:
+    """True only when the owner explicitly opted into metered AI Studio calls for this run."""
+    raw = os.environ.get(ALLOW_METERED_GEMINI_ENV_VAR, "").strip().casefold()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _metered_spend_cap_usd() -> float:
+    raw = os.environ.get(SPEND_CAP_ENV_VAR, "").strip()
+    if not raw:
+        raise GeminiSetupError(
+            f"{ALLOW_METERED_GEMINI_ENV_VAR}=1 requires an explicit positive {SPEND_CAP_ENV_VAR}."
+        )
+    try:
+        cap = float(raw)
+    except ValueError:
+        raise GeminiSetupError(f"Invalid {SPEND_CAP_ENV_VAR}: {raw!r}") from None
+    if cap <= 0:
+        raise GeminiSetupError(f"{SPEND_CAP_ENV_VAR} must be positive, got {cap}")
+    return cap
+
+
+def reset_metered_spend() -> None:
+    """Reset the in-process metered spend counter (used by tests and new capped runs)."""
+    global _metered_spend_usd
+    with _METERED_SPEND_LOCK:
+        _metered_spend_usd = 0.0
+
+
+def _check_metered_budget() -> None:
+    cap = _metered_spend_cap_usd()
+    with _METERED_SPEND_LOCK:
+        if _metered_spend_usd >= cap:
+            raise RuntimeError(
+                f"spend_cap: metered Gemini spend (${_metered_spend_usd:.2f}) reached cap (${cap:.2f})"
+            )
+
+
+def _record_metered_spend(cost_usd: float) -> None:
+    global _metered_spend_usd
+    if cost_usd > 0:
+        with _METERED_SPEND_LOCK:
+            _metered_spend_usd += cost_usd
+
+
+def _agy_model_id(model: str) -> str:
+    return _AGY_MODEL_MAP.get(model, model)
+
+
+def call_agy_transport(
+    prompt: str,
+    *,
+    system_prompt: str | None,
+    model: str,
+    timeout_seconds: int,
+    image_paths: list[Path],
+    requires_web: bool,
+    additional_dirs: list[str] | None = None,
+) -> TransportResult:
+    """Call Gemini via the subscription-backed Antigravity CLI (`agy -p`)."""
+    return _call_agy_transport(
+        prompt,
+        system_prompt=system_prompt,
+        model=model,
+        timeout_seconds=timeout_seconds,
+        image_paths=image_paths,
+        requires_web=requires_web,
+        additional_dirs=additional_dirs,
+    )
+
+
+def _call_agy_transport(
+    prompt: str,
+    *,
+    system_prompt: str | None,
+    model: str,
+    timeout_seconds: int,
+    image_paths: list[Path],
+    requires_web: bool,
+    additional_dirs: list[str] | None = None,
+) -> TransportResult:
+    """Call Gemini via the shared subscription ``fleetllm.agy_cli`` transport."""
+    for image_path in image_paths:
+        if not image_path.is_file():
+            raise FileNotFoundError(f"Image attachment not found: {image_path}")
+
+    body = _combine_prompts(system_prompt, prompt)
+    if requires_web:
+        body = (
+            "Use web search only for public-source research needed to answer the request. "
+            "Never put confidential deal terms, private metrics, or non-public material "
+            "into a search query.\n\n" + body
+        )
+
+    agy_model = _agy_model_id(model)
+    extra_dirs: list[str] = [d for d in (additional_dirs or []) if d]
+    for image_path in image_paths:
+        parent = str(image_path.parent)
+        if parent not in extra_dirs:
+            extra_dirs.append(parent)
+
+    try:
+        comp = agy_cli.complete(
+            body,
+            model=agy_model,
+            timeout_s=timeout_seconds,
+            add_dirs=extra_dirs,
+        )
+    except LLMError as exc:
+        raise RuntimeError(f"agy {exc.reason.value} for {agy_model}") from None
+
+    return TransportResult(
+        text=comp.text,
+        input_tokens=comp.input_tokens or 0,
+        cached_input_tokens=comp.cached_input_tokens or 0,
+        output_tokens=comp.output_tokens or 0,
+        reasoning_output_tokens=comp.reasoning_output_tokens or 0,
+    )
+
+
+def _dispatch_gemini_backend(
+    prompt: str,
+    *,
+    system_prompt: str | None,
+    model: str,
+    timeout_seconds: int,
+    image_paths: list[Path],
+    requires_web: bool,
+    additional_dirs: list[str] | None = None,
+) -> tuple[str, TransportResult]:
+    """Route Gemini through Antigravity subscription (`agy -p`) by default.
+
+    Metered AI Studio (`_call_gemini_transport`) is strictly opt-in via
+    `ANGEL_MEMOS_ALLOW_METERED_GEMINI=1` + `ANGEL_MEMOS_SPEND_CAP_USD`.
+    """
+    if is_metered_gemini_enabled():
+        _check_metered_budget()
+        res = _call_gemini_transport(
+            prompt,
+            system_prompt=system_prompt,
+            model=model,
+            timeout_seconds=timeout_seconds,
+            image_paths=image_paths,
+            requires_web=requires_web,
+        )
+        prices = _PUBLIC_PRICES_USD_PER_MTOK.get(model, (3.0, 15.0))
+        uncached = max(0, res.input_tokens - res.cached_input_tokens)
+        cost = (
+            (uncached / 1_000_000) * prices[0]
+            + (res.cached_input_tokens / 1_000_000) * (prices[0] * 0.05)
+            + ((res.output_tokens + res.reasoning_output_tokens) / 1_000_000) * prices[1]
+        )
+        _record_metered_spend(cost)
+        return "metered_api", res
+    return (
+        "subscription_agy",
+        _call_agy_transport(
+            prompt,
+            system_prompt=system_prompt,
+            model=model,
+            timeout_seconds=timeout_seconds,
+            image_paths=image_paths,
+            requires_web=requires_web,
+            additional_dirs=additional_dirs,
+        ),
+    )
+
+
 def call_llm(
     prompt: str,
     *,
@@ -280,6 +528,7 @@ def call_llm(
     run_id = str(uuid.uuid4())
     images = image_paths or []
     full_prompt = _combine_prompts(system_prompt, prompt)
+    gemini_transport_label = "metered_api" if is_metered_gemini_enabled() else "subscription_agy"
 
     def call_gemini_plain(
         _combined: str,
@@ -290,7 +539,7 @@ def call_llm(
         requires_web: bool,
     ) -> TransportResult:
         del _combined
-        return _call_gemini_transport(
+        _, result = _dispatch_gemini_backend(
             prompt,
             system_prompt=system_prompt,
             model=model,
@@ -298,11 +547,12 @@ def call_llm(
             image_paths=image_paths,
             requires_web=requires_web,
         )
+        return result
 
     backend_attempts: dict[str, tuple[str, str, str, Callable[..., TransportResult]]] = {
         "gemini": (
             "google",
-            "metered_api",
+            gemini_transport_label,
             route.gemini_model,
             call_gemini_plain,
         ),
@@ -405,14 +655,16 @@ def extract_structured[T: BaseModel](
             "Return ONLY one valid JSON object matching this schema — no markdown "
             f"code fences and no surrounding prose:\n{schema}"
         )
-        return _call_gemini_transport(
+        _, result = _dispatch_gemini_backend(
             request,
             system_prompt=system_prompt,
             model=route.gemini_model,
             timeout_seconds=timeout_seconds,
             image_paths=images,
             requires_web=route.requires_web,
+            additional_dirs=additional_dirs,
         )
+        return result
 
     def call_claude_structured(current_prompt: str) -> TransportResult:
         return _call_claude_structured_transport(
@@ -425,10 +677,11 @@ def extract_structured[T: BaseModel](
             image_paths=images,
         )
 
+    gemini_transport_label = "metered_api" if is_metered_gemini_enabled() else "subscription_agy"
     backend_providers: dict[str, tuple[str, str, str, Callable[[str], TransportResult]]] = {
         "gemini": (
             "google",
-            "metered_api",
+            gemini_transport_label,
             route.gemini_model,
             call_gemini,
         ),
@@ -732,6 +985,11 @@ def _call_claude_transport(
     )
 
 
+def agent_instructions_root() -> Path:
+    """Resolve the shared `agent-instructions` repository root."""
+    return _agent_instructions_root()
+
+
 def _agent_instructions_root() -> Path:
     override = os.environ.get(AGENT_INSTRUCTIONS_ROOT_ENV_VAR, "").strip()
     if override:
@@ -746,51 +1004,47 @@ def _agent_instructions_root() -> Path:
     )
 
 
-def _load_llm_policy_module() -> Any:
-    module_name = "_angel_memos_llm_policy"
-    existing = sys.modules.get(module_name)
-    if existing is None:
-        path = _agent_instructions_root() / "snippets" / "llm_policy.py"
-        spec = importlib.util.spec_from_file_location(module_name, path)
-        if spec is None or spec.loader is None:
-            raise RuntimeError("could not load the shared fleet LLM policy")
-        loaded = importlib.util.module_from_spec(spec)
-        sys.modules[module_name] = loaded
-        spec.loader.exec_module(loaded)
-        existing = loaded
-    return existing
+def policy_config_path(filename: str) -> Path:
+    """Resolve a fleet policy JSON path: ``AGENT_INSTRUCTIONS_HOME/config`` if set,
+    otherwise the committed standalone snapshot under ``angel_memos/config/``."""
+    override = os.environ.get(AGENT_INSTRUCTIONS_ROOT_ENV_VAR, "").strip()
+    if override:
+        return Path(override) / "config" / filename
+    return _SNAPSHOT_CONFIG_DIR / filename
 
 
 def subscription_backends() -> tuple[str, ...]:
-    """Return the fleet subscription CLI order (used by interactive launchers)."""
-    policy_mod = _load_llm_policy_module()
-    sub_fn = getattr(policy_mod, "subscription_route", None)
-    if not callable(sub_fn):
-        raise RuntimeError("shared fleet LLM policy has an invalid interface")
-    return tuple(
-        getattr(backend, "value", str(backend)) for backend in cast("tuple[object, ...]", sub_fn())
-    )
+    """Return the fleet subscription CLI order via ``fleetllm.policy``."""
+    policy = load_policy(policy_config_path("llm_routing_policy.json"))
+    route = policy.default_application_route
+    primary = os.environ.get(policy.primary_backend_env, route[0]).strip().lower()
+    if primary not in route:
+        raise RuntimeError(
+            f"{policy.primary_backend_env} selects a backend outside the application route."
+        )
+    ordered = (primary, *(b for b in route if b != primary))
+    raw_disable = os.environ.get(policy.fallback_disabled_env, "").strip().lower()
+    if raw_disable in {"1", "true", "yes", "on"}:
+        return ordered[:1]
+    return ordered
 
 
 def _fleet_provider_order() -> tuple[str, ...]:
     """Resolve fleet provider preference (`gemini > claude`) and subscription chain."""
-    policy_mod = _load_llm_policy_module()
-    preferred_fn = getattr(policy_mod, "preferred_provider_order", None)
-    if not callable(preferred_fn):
-        raise RuntimeError("shared fleet LLM policy has an invalid interface")
-    preferred = tuple(str(p) for p in cast("tuple[object, ...]", preferred_fn()))
+    policy = load_policy(policy_config_path("llm_routing_policy.json"))
     sub_backends = subscription_backends()
     ordered: list[str] = []
-    for provider in (*preferred, *sub_backends):
+    for provider in (*policy.preferred_provider_order, *sub_backends):
         if provider in {"gemini", "claude"} and provider not in ordered:
             ordered.append(provider)
     return tuple(ordered) or ("gemini", "claude")
 
 
 def _backends_for_purpose(purpose: Purpose) -> tuple[str, ...]:
-    if purpose in JUDGE_PURPOSES:
-        return JUDGE_ROUTE
-    return _fleet_provider_order()
+    backends = JUDGE_ROUTE if purpose in JUDGE_PURPOSES else _fleet_provider_order()
+    if is_fallback_disabled():
+        return backends[:1]
+    return backends
 
 
 def _ledger_entry(
@@ -840,11 +1094,17 @@ def _ledger_entry(
     )
 
 
-def _append_ledger(entry: _LedgerEntry) -> None:
+_LEDGER_LOCK = threading.Lock()
+
+
+def _append_ledger(entry: LedgerEntry) -> None:
+    recorder = _call_recorder.get()
+    if recorder is not None:
+        recorder.append(entry)
     configured = os.environ.get("ANGEL_MEMOS_LLM_LEDGER", "").strip()
     path = Path(configured) if configured else Path.home() / ".angel-memos" / "llm_calls.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
+    with _LEDGER_LOCK, path.open("a", encoding="utf-8") as handle:
         handle.write(entry.model_dump_json() + "\n")
 
 
@@ -872,27 +1132,14 @@ def _repair_prompt(prompt: str, error: ValidationError) -> str:
 
 
 def _extract_json_value(text: str) -> str:
-    stripped = text.strip()
-    if stripped.startswith("```"):
-        first_newline = stripped.find("\n")
-        stripped = (
-            stripped[first_newline + 1 :].strip() if first_newline >= 0 else stripped[3:].strip()
-        )
-    if stripped.endswith("```"):
-        stripped = stripped[:-3].rstrip()
-    starts = [index for opener in ("{", "[") if (index := stripped.find(opener)) >= 0]
-    if not starts:
-        raise RuntimeError("LLM response contained no JSON value")
-    candidate = stripped[min(starts) :]
     try:
-        _value, consumed = json.JSONDecoder().raw_decode(candidate)
-    except json.JSONDecodeError:
-        return candidate
-    return candidate[:consumed]
+        return extract_json(text)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from None
 
 
 def _sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return sha256_text(text)
 
 
 def _estimate_tokens(text: str) -> int:

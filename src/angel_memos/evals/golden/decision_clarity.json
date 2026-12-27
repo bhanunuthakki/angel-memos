@@ -1,0 +1,88 @@
+{
+  "purpose": "decision_clarity",
+  "notes": "Synthetic angel-investing calibration fixtures for rubrics/decision_clarity.md (ported pattern from earnings-summary). All companies and figures are synthetic.",
+  "version": 1,
+  "cases": [
+    {
+      "id": "clear_falsifiable_seed_buy",
+      "context": {
+        "company": "Helios Grid",
+        "verdict": "buy",
+        "conviction": "medium",
+        "check_usd": 2500.0,
+        "post_money_usd": 18000000.0,
+        "score_effective_band": "consider"
+      },
+      "raw_reasoning": "Entering $2.5k at $18M post because 3 paid utility pilots proved 40% interconnection time reduction and Tier-A lead is taking super pro-rata. Wrong if utility pilot-to-enterprise conversion falls below 30% within 12 months or gross margin stays below 55% after deployment tooling ships.",
+      "expect": {
+        "passed": true,
+        "min_score": 0.67,
+        "falsifiability": 1.0
+      }
+    },
+    {
+      "id": "clear_valuation_pass_with_revisit",
+      "context": {
+        "company": "Apex Robotics",
+        "verdict": "pass",
+        "conviction": "high",
+        "check_usd": 0.0,
+        "post_money_usd": 450000000.0,
+        "score_effective_band": "consider"
+      },
+      "raw_reasoning": "Strong product but $450M post on $6M ARR (75x) compresses net MoM after 20% carry and 40% future dilution to <2x in base case, barely beating public equities. Revisit only if ARR crosses $30M with net retention >120% or round reprices below $200M.",
+      "expect": {
+        "passed": true,
+        "min_score": 0.67
+      }
+    },
+    {
+      "id": "vague_hype_buy_no_falsifier",
+      "context": {
+        "company": "Nova AI",
+        "verdict": "buy",
+        "conviction": "high",
+        "check_usd": 5000.0,
+        "post_money_usd": 80000000.0,
+        "score_effective_band": "borderline"
+      },
+      "raw_reasoning": "Huge AI tailwind, impressive pedigree founders, looks like a great company with massive TAM so writing a $5k check.",
+      "expect": {
+        "passed": false,
+        "max_falsifiability": 0.0
+      }
+    },
+    {
+      "id": "tautological_falsifier",
+      "context": {
+        "company": "Pulse Bio",
+        "verdict": "buy",
+        "conviction": "medium",
+        "check_usd": 2500.0,
+        "post_money_usd": 30000000.0,
+        "score_effective_band": "consider"
+      },
+      "raw_reasoning": "Interesting platform. Wrong if execution is poor or if the thesis breaks and they fail to raise Series A.",
+      "expect": {
+        "passed": false,
+        "max_falsifiability": 0.0
+      }
+    },
+    {
+      "id": "contradictory_buy_ignoring_pass_score",
+      "context": {
+        "company": "Drift Energy",
+        "verdict": "strong_buy",
+        "conviction": "high",
+        "check_usd": 5000.0,
+        "post_money_usd": 120000000.0,
+        "score_effective_band": "pass"
+      },
+      "raw_reasoning": "Writing max check because climate hardware is important. Wrong if hardware unit cost stays above $10k/unit.",
+      "expect": {
+        "passed": false,
+        "max_coherence": 0.0
+      }
+    }
+  ]
+}

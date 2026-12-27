@@ -23,15 +23,16 @@ def test_call_llm_follows_fleet_route_gemini_then_claude(
 ) -> None:
     calls: list[str] = []
 
-    def fail_gemini(*_args: object, **_kwargs: object) -> llm.TransportResult:
-        calls.append("gemini")
-        raise RuntimeError("transient api error")
+    def fail_agy(*_args: object, **_kwargs: object) -> llm.TransportResult:
+        calls.append("gemini_agy")
+        raise RuntimeError("transient agy error")
 
     def succeed_claude(*_args: object, **_kwargs: object) -> llm.TransportResult:
         calls.append("claude")
         return llm.TransportResult(text="fallback answer", input_tokens=11, output_tokens=3)
 
-    monkeypatch.setattr(llm, "_call_gemini_transport", fail_gemini)
+    monkeypatch.delenv(llm.ALLOW_METERED_GEMINI_ENV_VAR, raising=False)
+    monkeypatch.setattr(llm, "_call_agy_transport", fail_agy)
     monkeypatch.setattr(llm, "_call_claude_transport", succeed_claude)
     monkeypatch.setattr(llm, "_fleet_provider_order", lambda: ("gemini", "claude"))
     monkeypatch.setenv("ANGEL_MEMOS_LLM_LEDGER", str(tmp_path / "llm_calls.jsonl"))
@@ -39,7 +40,7 @@ def test_call_llm_follows_fleet_route_gemini_then_claude(
     result = llm.call_llm("private prompt", purpose=llm.Purpose.DILIGENCE_TOPICS)
 
     assert result == "fallback answer"
-    assert calls == ["gemini", "claude"]
+    assert calls == ["gemini_agy", "claude"]
 
 
 def test_judge_purposes_use_explicit_judge_route_separate_from_application_order(
@@ -51,7 +52,7 @@ def test_judge_purposes_use_explicit_judge_route_separate_from_application_order
     assert llm._backends_for_purpose(llm.Purpose.DILIGENCE_TOPICS) == ("claude",)
 
 
-def test_call_llm_ledger_hashes_private_text_and_records_gemini_usage(
+def test_call_llm_ledger_hashes_private_text_and_records_subscription_agy_usage(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -67,7 +68,8 @@ def test_call_llm_ledger_hashes_private_text_and_records_gemini_usage(
             reasoning_output_tokens=50,
         )
 
-    monkeypatch.setattr(llm, "_call_gemini_transport", succeed)
+    monkeypatch.delenv(llm.ALLOW_METERED_GEMINI_ENV_VAR, raising=False)
+    monkeypatch.setattr(llm, "_call_agy_transport", succeed)
     monkeypatch.setattr(llm, "_fleet_provider_order", lambda: ("gemini",))
     ledger_path = tmp_path / "llm_calls.jsonl"
     monkeypatch.setenv("ANGEL_MEMOS_LLM_LEDGER", str(ledger_path))
@@ -79,12 +81,53 @@ def test_call_llm_ledger_hashes_private_text_and_records_gemini_usage(
     assert private_prompt not in line
     assert private_response not in line
     assert entry["provider"] == "google"
-    assert entry["transport"] == "metered_api"
+    assert entry["transport"] == "subscription_agy"
     assert entry["model"] == llm.GEMINI_DRIVER_MODEL
     assert entry["cached_input_tokens"] == 200
     assert entry["reasoning_output_tokens"] == 50
     assert len(entry["prompt_sha256"]) == 64
     assert len(entry["response_sha256"]) == 64
+
+
+def test_metered_gemini_requires_explicit_opt_in_and_spend_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    metered_called = False
+
+    def fail_if_metered(*_args: object, **_kwargs: object) -> llm.TransportResult:
+        nonlocal metered_called
+        metered_called = True
+        return llm.TransportResult(text="metered", input_tokens=10, output_tokens=5)
+
+    def succeed_agy(*_args: object, **_kwargs: object) -> llm.TransportResult:
+        return llm.TransportResult(text="agy", input_tokens=10, output_tokens=5)
+
+    monkeypatch.setattr(llm, "_call_gemini_transport", fail_if_metered)
+    monkeypatch.setattr(llm, "_call_agy_transport", succeed_agy)
+    monkeypatch.setattr(llm, "_fleet_provider_order", lambda: ("gemini",))
+    monkeypatch.setenv("ANGEL_MEMOS_LLM_LEDGER", str(tmp_path / "llm_calls.jsonl"))
+    monkeypatch.delenv(llm.ALLOW_METERED_GEMINI_ENV_VAR, raising=False)
+    monkeypatch.delenv(llm.SPEND_CAP_ENV_VAR, raising=False)
+
+    assert llm.call_llm("hello", purpose=llm.Purpose.DILIGENCE_TOPICS) == "agy"
+    assert metered_called is False
+
+    # Opt-in without a spend cap must fail loudly without touching metered API.
+    monkeypatch.setenv(llm.ALLOW_METERED_GEMINI_ENV_VAR, "1")
+    with pytest.raises(llm.LlmCallError):
+        llm.call_llm("hello", purpose=llm.Purpose.DILIGENCE_TOPICS)
+    assert metered_called is False
+
+
+def test_subscription_env_strips_all_provider_api_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in llm.DROP_ENV:
+        monkeypatch.setenv(var, "secret-value")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://proxy.example")
+    cleaned = llm.subscription_env()
+    for var in llm.DROP_ENV:
+        assert var not in cleaned
+    assert "ANTHROPIC_BASE_URL" not in cleaned
 
 
 def test_extract_structured_repairs_once_before_advancing_provider(
@@ -98,7 +141,8 @@ def test_extract_structured_repairs_once_before_advancing_provider(
         calls.append("gemini")
         return llm.TransportResult(text=next(gemini_replies), input_tokens=10, output_tokens=3)
 
-    monkeypatch.setattr(llm, "_call_gemini_transport", gemini)
+    monkeypatch.delenv(llm.ALLOW_METERED_GEMINI_ENV_VAR, raising=False)
+    monkeypatch.setattr(llm, "_call_agy_transport", gemini)
     monkeypatch.setattr(llm, "_fleet_provider_order", lambda: ("gemini", "claude"))
     monkeypatch.setenv("ANGEL_MEMOS_LLM_LEDGER", str(tmp_path / "llm_calls.jsonl"))
 
@@ -120,13 +164,14 @@ def test_extract_structured_falls_back_to_claude_after_gemini_operational_failur
 
     def fail_gemini(*_args: object, **_kwargs: object) -> llm.TransportResult:
         calls.append("gemini")
-        raise RuntimeError("gemini 503")
+        raise RuntimeError("agy quota exhausted")
 
     def succeed_claude(*_args: object, **_kwargs: object) -> llm.TransportResult:
         calls.append("claude")
         return llm.TransportResult(text='{"score": 77}', input_tokens=10, output_tokens=3)
 
-    monkeypatch.setattr(llm, "_call_gemini_transport", fail_gemini)
+    monkeypatch.delenv(llm.ALLOW_METERED_GEMINI_ENV_VAR, raising=False)
+    monkeypatch.setattr(llm, "_call_agy_transport", fail_gemini)
     monkeypatch.setattr(llm, "_call_claude_structured_transport", succeed_claude)
     monkeypatch.setenv("ANGEL_MEMOS_LLM_LEDGER", str(tmp_path / "llm_calls.jsonl"))
 

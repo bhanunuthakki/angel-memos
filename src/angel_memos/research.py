@@ -277,6 +277,9 @@ class _FounderProfileList(BaseModel):
     profiles: list[FounderProfile]
 
 
+FounderProfileList = _FounderProfileList
+
+
 def load_or_profile_founders(
     folder: Path, founder_names: list[str], company_name: str
 ) -> list[FounderProfile]:

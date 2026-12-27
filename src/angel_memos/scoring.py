@@ -64,12 +64,13 @@ class Confidence(StrEnum):
 
 
 class RubricVersion(StrEnum):
-    """Versioned score contracts. V1 remains available as the rollback path."""
+    """Versioned score contracts. V2.3 uses the shared EvidencePack; V2.2..V1 remain rollback paths."""
 
     V1 = "v1"
     V2 = "v2"
     V2_1 = "v2.1"
     V2_2 = "v2.2"
+    V2_3 = "v2.3"
 
 
 class DealArchetype(StrEnum):
@@ -153,6 +154,7 @@ _RUBRIC_WEIGHTS: dict[RubricVersion, dict[FactorName, float]] = {
     RubricVersion.V2: V2_WEIGHTED_COMPS_WEIGHTS,
     RubricVersion.V2_1: V2_1_WEIGHTS,
     RubricVersion.V2_2: V2_WEIGHTS,
+    RubricVersion.V2_3: V2_WEIGHTS,
 }
 
 
@@ -781,7 +783,8 @@ def build_report_v2(
         RubricVersion.V2,
         RubricVersion.V2_1,
         RubricVersion.V2_2,
-    ] = RubricVersion.V2_2,
+        RubricVersion.V2_3,
+    ] = RubricVersion.V2_3,
     generated_on: date | None = None,
     deck_present: bool = True,
     stage: Stage | None = None,
@@ -1494,222 +1497,306 @@ def run_score_phase(
     folder: Path,
     *,
     investor_db_path: Path | None = None,
-    rubric_version: RubricVersion = RubricVersion.V2_2,
+    rubric_version: RubricVersion = RubricVersion.V2_3,
     archetype: DealArchetype | None = None,
 ) -> dict[str, Path]:
     """Score a company folder end-to-end and write score_report.{json,md}.
 
-    Reuses cached AL metadata, deck content, and founder profiles. V2.2 does
-    not research or weight comparable valuations; those belong to the later
-    decision/return-underwriting workflow. Historical v1/v2 remain explicit
-    rollback contracts and still load comparable deals. If
-    `research_memo.md` exists the report is tier="deep".
+    V2.3 (default) consumes the shared `EvidencePack` (AL memo prose, all 11
+    `DeckContent` fields, founder profiles, recent events, investor grades,
+    owner notes, and `research_memo.md`). V2.2 remains an exact rollback path
+    for baseline `B0` comparison. Historical v1/v2 remain rollback contracts
+    that still load comparable deals. If `research_memo.md` exists the report
+    is tier="deep".
     """
     from angel_memos import investors
+    from angel_memos.evidence import build_evidence_pack, render_evidence_pack_brief
+    from angel_memos.llm import record_llm_calls
     from angel_memos.materials import (
         load_materials,
         load_or_parse_angellist,
         load_or_parse_deck,
         read_text,
     )
+    from angel_memos.models import DiligenceTopics
     from angel_memos.research import (
         load_or_find_comps,
+        load_or_find_events,
         load_or_profile_founders,
         render_comparable_deals_text,
         render_founder_profiles_text,
     )
-
-    materials = load_materials(folder)
-    al = load_or_parse_angellist(folder, materials)
-    deck_content = load_or_parse_deck(folder, materials)
-    profiles = load_or_profile_founders(folder, al.founders, al.company)
-    comps = None
-    if rubric_uses_comparable_research(rubric_version):
-        category_keywords = list(al.markets)
-        if deck_content is not None and deck_content.icp:
-            category_keywords.append(deck_content.icp)
-        comps = load_or_find_comps(
-            folder,
-            al.company,
-            category_keywords,
-            al.stage,
-            deck_content.product_description if deck_content is not None else "",
-        )
-
-    conn = investors.connect(investor_db_path)
-    investor_records = investors.lookup_or_grade(
-        conn,
-        list(al.co_investors),
-        context=f"Co-investor on {al.company} {al.stage.value} round.",
+    from angel_memos.run_manifest import (
+        append_phase_run,
+        build_phase_run_record,
+        cache_hit_snapshot,
     )
-    investors_text = "\n".join(
-        f"  - {r.display_name}: Grade {r.research.grade.value} — {r.research.track_record_summary}"
-        for r in investor_records
-    )
+    from angel_memos.triage import compute_triage_verdict
 
-    memo_path = folder / RESEARCH_MEMO_FILENAME
-    research_memo_text = memo_path.read_text(encoding="utf-8") if memo_path.is_file() else ""
-    tier: Literal["quick", "deep"] = "deep" if research_memo_text else "quick"
-
-    deck_text = ""
-    if deck_content is not None:
-        deck_text = (
-            f"Product: {deck_content.product_description}\n"
-            f"ICP: {deck_content.icp}\n"
-            f"Traction: {deck_content.traction or '(not disclosed)'}\n"
-            f"Differentiation: {deck_content.differentiation or '(not disclosed)'}\n"
-            f"Market claims: {deck_content.market_claims or '(none)'}"
-        )
-    notes_text = "\n\n".join(f"--- {n.path.name} ---\n{read_text(n)}" for n in materials.notes)
-
-    brief = build_deal_brief(
-        al,
-        deck_text=deck_text,
-        founders_text=render_founder_profiles_text(profiles),
-        comps_text=render_comparable_deals_text(comps) if comps is not None else "",
-        investors_text=investors_text,
-        notes_text=notes_text,
-        research_memo_text=research_memo_text,
-    )
-
-    team, team_confidence = team_score([p.pedigree_tier for p in profiles])
-    coinv, coinv_confidence = coinvestor_score([r.research.grade.value for r in investor_records])
-    comp_valuations = (
-        [c.valuation_usd for c in comps.comps if c.valuation_usd is not None]
-        if comps is not None
-        else []
-    )
-    team_rationale = "Pedigree tiers: " + (
-        ", ".join(f"{p.name}={p.pedigree_tier}" for p in profiles) or "none surfaced"
-    )
-    coinvestor_rationale = "Grades: " + (
-        ", ".join(f"{r.display_name}={r.research.grade.value}" for r in investor_records)
-        or "no co-investors disclosed"
-    )
-
-    if rubric_version in {
-        RubricVersion.V2,
-        RubricVersion.V2_1,
-        RubricVersion.V2_2,
-    }:
-        selected_archetype = archetype or select_archetype(brief)
-        weights = _RUBRIC_WEIGHTS[rubric_version]
-        team_fit = judge_factor(
-            FactorName.TEAM,
-            brief,
-            weights[FactorName.TEAM],
-            archetype=selected_archetype,
-        )
-        factors = [
-            blend_team_factor(
-                pedigree_score=team,
-                pedigree_confidence=team_confidence,
-                pedigree_rationale=team_rationale,
-                fit_factor=team_fit,
-            ),
-            judge_factor(
-                FactorName.MARKET,
-                brief,
-                weights[FactorName.MARKET],
-                archetype=selected_archetype,
-            ),
-            judge_factor(
-                FactorName.COMMERCIAL_EVIDENCE,
-                brief,
-                weights[FactorName.COMMERCIAL_EVIDENCE],
-                archetype=selected_archetype,
-            ),
-            judge_factor(
-                FactorName.DEFENSIBILITY,
-                brief,
-                weights[FactorName.DEFENSIBILITY],
-                archetype=selected_archetype,
-            ),
-            judge_factor(
-                FactorName.EXECUTION_CAPITAL,
-                brief,
-                weights[FactorName.EXECUTION_CAPITAL],
-                archetype=selected_archetype,
-            ),
-            FactorScore(
-                name=FactorName.CO_INVESTORS,
-                score=coinv,
-                weight=weights[FactorName.CO_INVESTORS],
-                confidence=coinv_confidence,
-                rationale=coinvestor_rationale,
-                method="deterministic",
-            ),
-        ]
-        if rubric_version is RubricVersion.V2:
-            factors.insert(
-                -1,
-                terms_return_factor(
-                    al.post_money_usd,
-                    comp_valuations,
-                    estimated_expenses_pct=al.estimated_expenses_pct,
-                    gross_carry_pct=al.gross_carry_pct,
-                ),
+    cache_hits = cache_hit_snapshot(folder)
+    pack_sha256: str | None = None
+    evidence_coverage: float | None = None
+    with record_llm_calls() as llm_entries:
+        materials = load_materials(folder)
+        al = load_or_parse_angellist(folder, materials)
+        deck_content = load_or_parse_deck(folder, materials)
+        profiles = load_or_profile_founders(folder, al.founders, al.company)
+        comps = None
+        if rubric_uses_comparable_research(rubric_version):
+            category_keywords = list(al.markets)
+            if deck_content is not None and deck_content.icp:
+                category_keywords.append(deck_content.icp)
+            comps = load_or_find_comps(
+                folder,
+                al.company,
+                category_keywords,
+                al.stage,
+                deck_content.product_description if deck_content is not None else "",
             )
-        report = build_report_v2(
-            al.company,
-            tier,
-            factors,
-            archetype=selected_archetype,
-            summary=build_summary(factors),
-            rubric_version=cast(
-                "Literal[RubricVersion.V2, RubricVersion.V2_1, RubricVersion.V2_2]",
-                rubric_version,
-            ),
-            deck_present=materials.deck is not None,
-            stage=al.stage,
+
+        conn = investors.connect(investor_db_path)
+        investor_records = investors.lookup_or_grade(
+            conn,
+            list(al.co_investors),
+            context=f"Co-investor on {al.company} {al.stage.value} round.",
         )
-    else:
-        terms, terms_confidence, terms_rationale = valuation_score(
-            al.post_money_usd, comp_valuations
+        investors_text = "\n".join(
+            f"  - {r.display_name}: Grade {r.research.grade.value} — {r.research.track_record_summary}"
+            for r in investor_records
         )
-        factors = [
-            FactorScore(
-                name=FactorName.TEAM,
-                score=team,
-                weight=DEFAULT_WEIGHTS[FactorName.TEAM],
-                confidence=team_confidence,
-                rationale=team_rationale,
-                method="deterministic",
-            ),
-            FactorScore(
-                name=FactorName.CO_INVESTORS,
-                score=coinv,
-                weight=DEFAULT_WEIGHTS[FactorName.CO_INVESTORS],
-                confidence=coinv_confidence,
-                rationale=coinvestor_rationale,
-                method="deterministic",
-            ),
-            judge_factor(FactorName.MARKET, brief, DEFAULT_WEIGHTS[FactorName.MARKET]),
-            judge_factor(
-                FactorName.TRACTION_TECH,
+
+        memo_path = folder / RESEARCH_MEMO_FILENAME
+        research_memo_text = memo_path.read_text(encoding="utf-8") if memo_path.is_file() else ""
+        tier: Literal["quick", "deep"] = "deep" if research_memo_text else "quick"
+
+        if rubric_version is RubricVersion.V2_3:
+            category_keywords = list(al.markets)
+            if deck_content is not None and deck_content.icp:
+                category_keywords.append(deck_content.icp)
+            anchors = list(al.co_investors) + (
+                list(deck_content.competitors_mentioned)[:4] if deck_content is not None else []
+            )
+            events = load_or_find_events(
+                folder,
+                al.company,
+                category_keywords,
+                anchor_names=anchors,
+            )
+            pack = build_evidence_pack(
+                materials,
+                al,
+                deck_content=deck_content,
+                founder_profiles=profiles,
+                comps=comps,
+                events=events,
+                investors_text=investors_text,
+                research_memo_text=research_memo_text,
+            )
+            pack_sha256 = pack.pack_sha256
+            evidence_coverage = pack.coverage.score
+            brief = render_evidence_pack_brief(pack, include_comps=False)
+        else:
+            deck_text = ""
+            if deck_content is not None:
+                deck_text = (
+                    f"Product: {deck_content.product_description}\n"
+                    f"ICP: {deck_content.icp}\n"
+                    f"Traction: {deck_content.traction or '(not disclosed)'}\n"
+                    f"Differentiation: {deck_content.differentiation or '(not disclosed)'}\n"
+                    f"Market claims: {deck_content.market_claims or '(none)'}"
+                )
+            notes_text = "\n\n".join(
+                f"--- {n.path.name} ---\n{read_text(n)}" for n in materials.notes
+            )
+            brief = build_deal_brief(
+                al,
+                deck_text=deck_text,
+                founders_text=render_founder_profiles_text(profiles),
+                comps_text=render_comparable_deals_text(comps) if comps is not None else "",
+                investors_text=investors_text,
+                notes_text=notes_text,
+                research_memo_text=research_memo_text,
+            )
+
+        team, team_confidence = team_score([p.pedigree_tier for p in profiles])
+        coinv, coinv_confidence = coinvestor_score(
+            [r.research.grade.value for r in investor_records]
+        )
+        comp_valuations = (
+            [c.valuation_usd for c in comps.comps if c.valuation_usd is not None]
+            if comps is not None
+            else []
+        )
+        team_rationale = "Pedigree tiers: " + (
+            ", ".join(f"{p.name}={p.pedigree_tier}" for p in profiles) or "none surfaced"
+        )
+        coinvestor_rationale = "Grades: " + (
+            ", ".join(f"{r.display_name}={r.research.grade.value}" for r in investor_records)
+            or "no co-investors disclosed"
+        )
+
+        if rubric_version in {
+            RubricVersion.V2,
+            RubricVersion.V2_1,
+            RubricVersion.V2_2,
+            RubricVersion.V2_3,
+        }:
+            selected_archetype = archetype or select_archetype(brief)
+            weights = _RUBRIC_WEIGHTS[rubric_version]
+            team_fit = judge_factor(
+                FactorName.TEAM,
                 brief,
-                DEFAULT_WEIGHTS[FactorName.TRACTION_TECH],
-            ),
-            FactorScore(
-                name=FactorName.TERMS_VALUATION,
-                score=terms,
-                weight=DEFAULT_WEIGHTS[FactorName.TERMS_VALUATION],
-                confidence=terms_confidence,
-                rationale=terms_rationale,
-                method="deterministic",
-            ),
-        ]
-        report = build_report(
-            al.company,
-            tier,
-            factors,
-            summary=build_summary(factors),
-            deck_present=materials.deck is not None,
-        )
+                weights[FactorName.TEAM],
+                archetype=selected_archetype,
+            )
+            factors = [
+                blend_team_factor(
+                    pedigree_score=team,
+                    pedigree_confidence=team_confidence,
+                    pedigree_rationale=team_rationale,
+                    fit_factor=team_fit,
+                ),
+                judge_factor(
+                    FactorName.MARKET,
+                    brief,
+                    weights[FactorName.MARKET],
+                    archetype=selected_archetype,
+                ),
+                judge_factor(
+                    FactorName.COMMERCIAL_EVIDENCE,
+                    brief,
+                    weights[FactorName.COMMERCIAL_EVIDENCE],
+                    archetype=selected_archetype,
+                ),
+                judge_factor(
+                    FactorName.DEFENSIBILITY,
+                    brief,
+                    weights[FactorName.DEFENSIBILITY],
+                    archetype=selected_archetype,
+                ),
+                judge_factor(
+                    FactorName.EXECUTION_CAPITAL,
+                    brief,
+                    weights[FactorName.EXECUTION_CAPITAL],
+                    archetype=selected_archetype,
+                ),
+                FactorScore(
+                    name=FactorName.CO_INVESTORS,
+                    score=coinv,
+                    weight=weights[FactorName.CO_INVESTORS],
+                    confidence=coinv_confidence,
+                    rationale=coinvestor_rationale,
+                    method="deterministic",
+                ),
+            ]
+            if rubric_version is RubricVersion.V2:
+                factors.insert(
+                    -1,
+                    terms_return_factor(
+                        al.post_money_usd,
+                        comp_valuations,
+                        estimated_expenses_pct=al.estimated_expenses_pct,
+                        gross_carry_pct=al.gross_carry_pct,
+                    ),
+                )
+            report = build_report_v2(
+                al.company,
+                tier,
+                factors,
+                archetype=selected_archetype,
+                summary=build_summary(factors),
+                rubric_version=cast(
+                    "Literal[RubricVersion.V2, RubricVersion.V2_1, RubricVersion.V2_2, RubricVersion.V2_3]",
+                    rubric_version,
+                ),
+                deck_present=materials.deck is not None,
+                stage=al.stage,
+            )
+        else:
+            terms, terms_confidence, terms_rationale = valuation_score(
+                al.post_money_usd, comp_valuations
+            )
+            factors = [
+                FactorScore(
+                    name=FactorName.TEAM,
+                    score=team,
+                    weight=DEFAULT_WEIGHTS[FactorName.TEAM],
+                    confidence=team_confidence,
+                    rationale=team_rationale,
+                    method="deterministic",
+                ),
+                FactorScore(
+                    name=FactorName.CO_INVESTORS,
+                    score=coinv,
+                    weight=DEFAULT_WEIGHTS[FactorName.CO_INVESTORS],
+                    confidence=coinv_confidence,
+                    rationale=coinvestor_rationale,
+                    method="deterministic",
+                ),
+                judge_factor(FactorName.MARKET, brief, DEFAULT_WEIGHTS[FactorName.MARKET]),
+                judge_factor(
+                    FactorName.TRACTION_TECH,
+                    brief,
+                    DEFAULT_WEIGHTS[FactorName.TRACTION_TECH],
+                ),
+                FactorScore(
+                    name=FactorName.TERMS_VALUATION,
+                    score=terms,
+                    weight=DEFAULT_WEIGHTS[FactorName.TERMS_VALUATION],
+                    confidence=terms_confidence,
+                    rationale=terms_rationale,
+                    method="deterministic",
+                ),
+            ]
+            report = build_report(
+                al.company,
+                tier,
+                factors,
+                summary=build_summary(factors),
+                deck_present=materials.deck is not None,
+            )
+    dil_topics: DiligenceTopics | None = None
+    dil_json_path = folder / "diligence_topics.json"
+    if dil_json_path.is_file():
+        try:
+            dil_topics = DiligenceTopics.model_validate_json(
+                dil_json_path.read_text(encoding="utf-8")
+            )
+        except Exception:
+            dil_topics = None
+    triage = compute_triage_verdict(
+        report,
+        diligence_topics=dil_topics,
+        founder_tiers=[p.pedigree_tier for p in profiles],
+        investor_grades=[r.research.grade.value for r in investor_records],
+        evidence_coverage=evidence_coverage,
+        pack_sha256=pack_sha256,
+    )
     json_path = folder / SCORE_JSON_FILENAME
     md_path = folder / SCORE_MD_FILENAME
     json_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
     md_path.write_text(render_score_markdown(report), encoding="utf-8")
+    append_phase_run(
+        folder,
+        build_phase_run_record(
+            phase="score",
+            folder=folder,
+            cache_hits=cache_hits,
+            llm_entries=llm_entries,
+            outputs=[json_path, md_path],
+            metadata={
+                "rubric_version": report.rubric_version.value,
+                "tier": report.tier,
+                "deck_present": report.deck_present,
+                "archetype": report.archetype.value,
+                "band": report.band.value,
+                "effective_band": (report.effective_band or report.band).value,
+                "total": round(report.total, 2),
+                "pack_sha256": pack_sha256,
+                "triage_verdict": triage.verdict.value,
+            },
+        ),
+    )
     return {"score_json": json_path, "score_md": md_path}
 
 
@@ -1729,7 +1816,8 @@ def render_score_markdown(report: ScoreReport) -> str:
     """Render the scorecard as a compact markdown report."""
     version_context = (
         f"{report.rubric_version.value}, {report.tier} tier"
-        if report.rubric_version in {RubricVersion.V2, RubricVersion.V2_1, RubricVersion.V2_2}
+        if report.rubric_version
+        in {RubricVersion.V2, RubricVersion.V2_1, RubricVersion.V2_2, RubricVersion.V2_3}
         else f"{report.tier} tier"
     )
     lines: list[str] = [
@@ -1742,6 +1830,7 @@ def render_score_markdown(report: ScoreReport) -> str:
         RubricVersion.V2,
         RubricVersion.V2_1,
         RubricVersion.V2_2,
+        RubricVersion.V2_3,
     }:
         effective_band = report.effective_band or report.band
         provisional = " (provisional)" if report.provisional else ""
@@ -1757,7 +1846,8 @@ def render_score_markdown(report: ScoreReport) -> str:
     if not report.deck_present:
         factor_description = (
             "core evidence factors"
-            if report.rubric_version in {RubricVersion.V2, RubricVersion.V2_1, RubricVersion.V2_2}
+            if report.rubric_version
+            in {RubricVersion.V2, RubricVersion.V2_1, RubricVersion.V2_2, RubricVersion.V2_3}
             else "market and traction/tech"
         )
         lines.extend(

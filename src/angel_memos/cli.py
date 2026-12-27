@@ -28,6 +28,18 @@ import click
 from angel_memos import investors as investors_db
 from angel_memos.config import Config, load_config
 from angel_memos.diligence import run_diligence_phase
+from angel_memos.evals import (
+    capture_corpus,
+    default_eval_root,
+    export_blind_labels,
+    gate_folder,
+    grade_deal_folder,
+    load_captured_cases,
+    load_owner_bar,
+    plan_stability_study,
+    run_stability_study,
+    summarize_eval_status,
+)
 from angel_memos.ingest import IngestResult, default_inbox, run_ingest
 from angel_memos.memo import (
     approve_public_entry,
@@ -156,11 +168,11 @@ def approve_public(company: str, folder: Path | None, approved_by: str) -> None:
 @click.option(
     "--rubric-version",
     type=click.Choice([version.value for version in RubricVersion], case_sensitive=False),
-    default=RubricVersion.V2_2.value,
+    default=RubricVersion.V2_3.value,
     show_default=True,
     help=(
-        "Scoring contract. V2.2 is the comp-free default with 15% "
-        "co-investor weight; v2.1, v2, and v1 remain rollback paths."
+        "Scoring contract. V2.3 is the comp-free EvidencePack default (AL prose + "
+        "full deck + recent events); v2.2, v2.1, v2, and v1 remain rollback paths."
     ),
 )
 @click.option(
@@ -199,6 +211,7 @@ def score(
         RubricVersion.V2,
         RubricVersion.V2_1,
         RubricVersion.V2_2,
+        RubricVersion.V2_3,
     }:
         click.echo(
             f"  Effective: {(report.effective_band or report.band).value}; "
@@ -227,6 +240,251 @@ def score_eval() -> None:
     click.echo(calibration_summary(reports))
     if skipped:
         click.echo(f"  ({skipped} report(s) skipped: legacy/invalid contract)")
+
+
+@main.group(name="eval")
+def eval_group() -> None:
+    """Evaluation stack: freeze private deal corpus, export blind-label sheets,
+    and inspect the owner's quality bar."""
+
+
+@eval_group.command(name="capture")
+@click.option(
+    "--out",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Output folder outside Git (default: ~/.angel-memos/evals/corpus/<timestamp>).",
+)
+def eval_capture(out: Path | None) -> None:
+    """Freeze a read-only corpus snapshot (hashes + caches + current outputs)."""
+    from datetime import UTC, datetime
+
+    cfg = load_config()
+    target = out or (default_eval_root() / "corpus" / datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ"))
+    try:
+        manifest = capture_corpus(cfg, target)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
+    click.echo(f"Captured {manifest.total_cases} case(s) to {target}")
+    click.echo(f"  corpus_sha256: {manifest.corpus_sha256}")
+    for slice_name, count in sorted(manifest.slice_counts.items()):
+        click.echo(f"  {slice_name}: {count}")
+
+
+@eval_group.command(name="blind-labels")
+@click.option(
+    "--out",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Output folder outside Git (default: ~/.angel-memos/evals).",
+)
+@click.option(
+    "--rubric-version",
+    default="v2.2",
+    show_default=True,
+    help="Cohort rubric version to include in the blind-labeling sheet.",
+)
+def eval_blind_labels(out: Path | None, rubric_version: str) -> None:
+    """Export a blind-labeling worksheet (AL facts only; zero AI scores/verdicts)."""
+    cfg = load_config()
+    target = out or default_eval_root()
+    try:
+        outputs = export_blind_labels(cfg, target, rubric_version=rubric_version)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
+    for label, path in outputs.items():
+        click.echo(f"  {label}: {path}")
+
+
+@eval_group.command(name="owner-bar")
+def eval_owner_bar() -> None:
+    """Validate and summarize `owner_bar.json` checks and triage policy."""
+    bar = load_owner_bar()
+    click.echo(
+        f"owner_bar v{bar.version} — {len(bar.checks)} check(s), "
+        f"judge={bar.policy.judge_model} ({bar.policy.judge_transport})"
+    )
+    click.echo(f"  FN/FP target: {bar.policy.power_law_fn_fp_ratio}")
+    for check in bar.checks:
+        purposes = ", ".join(check.purposes)
+        click.echo(f"  [{check.status}] {check.id} ({purposes})")
+
+
+@eval_group.command(name="gate")
+@click.argument("company", required=False)
+@click.option("--folder", type=click.Path(path_type=Path), default=None)
+@click.option(
+    "--all",
+    "run_all",
+    is_flag=True,
+    default=False,
+    help="Audit Layer 0 deterministic gates across all local deal folders (0 LLM calls).",
+)
+def eval_gate(company: str | None, folder: Path | None, run_all: bool) -> None:
+    """Run Layer 0 deterministic verification gates (0 LLM calls)."""
+    cfg = load_config()
+    targets: list[Path] = []
+    if run_all:
+        for root in (cfg.evaluation_root, cfg.portfolio_root, cfg.passed_root):
+            if root.is_dir():
+                targets.extend(sorted(p for p in root.iterdir() if p.is_dir()))
+    elif company is not None or folder is not None:
+        targets.append(_resolve_company_folder(company or "", folder, cfg))
+    else:
+        raise click.ClickException("Pass a <company>, --folder, or --all.")
+
+    total_checks = 0
+    total_failed = 0
+    for target in targets:
+        results = gate_folder(target)
+        for res in results:
+            total_checks += 1
+            if not res.passed:
+                total_failed += 1
+                click.echo(f"FAIL {target.name} [{res.artifact_kind}] ({len(res.failures)}):")
+                for fail in res.failures:
+                    click.echo(f"  - [{fail.code}] ({fail.location}): {fail.message}")
+            elif not run_all:
+                click.echo(f"PASS {target.name} [{res.artifact_kind}]")
+    click.echo(
+        f"Layer 0 gate summary: {total_checks - total_failed}/{total_checks} passed "
+        f"({total_failed} failed across {len(targets)} folder(s))."
+    )
+
+
+@eval_group.command(name="stability")
+@click.option(
+    "--corpus",
+    type=click.Path(path_type=Path, exists=True, file_okay=False),
+    required=True,
+    help="Path to a frozen corpus snapshot created by `angel-memos eval capture`.",
+)
+@click.option(
+    "--mode",
+    type=click.Choice(["synthesis", "extraction", "retrieval"]),
+    default="synthesis",
+    show_default=True,
+)
+@click.option(
+    "--phase",
+    type=click.Choice(["diligence", "score", "both"]),
+    default="diligence",
+    show_default=True,
+)
+@click.option(
+    "--rubric-version",
+    type=click.Choice([v.value for v in RubricVersion], case_sensitive=False),
+    default=RubricVersion.V2_3.value,
+    show_default=True,
+)
+@click.option("--repeats", type=int, default=3, show_default=True)
+@click.option("--max-deals", type=int, default=None)
+@click.option("--workers", type=int, default=1, show_default=True)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Print the stratified plan, call count, and cost estimate without calling LLMs.",
+)
+def eval_stability(
+    corpus: Path,
+    mode: str,
+    phase: str,
+    rubric_version: str,
+    repeats: int,
+    max_deals: int | None,
+    workers: int,
+    dry_run: bool,
+) -> None:
+    """Layer 1 repeatability eval on isolated temp copies (fallback disabled)."""
+    from typing import Literal, cast
+
+    _, cases = load_captured_cases(corpus)
+    mode_lit = cast("Literal['synthesis', 'extraction', 'retrieval']", mode)
+    phase_lit = cast("Literal['diligence', 'score', 'both']", phase)
+    rv = RubricVersion(rubric_version)
+    plan = plan_stability_study(
+        cases,
+        mode=mode_lit,
+        phase=phase_lit,
+        rubric_version=rv,
+        repeats=repeats,
+        max_deals=max_deals,
+    )
+    click.echo(
+        f"Stability plan ({plan.mode}/{plan.phase}, {plan.rubric_version}, "
+        f"transport={plan.transport}): {len(plan.selected_case_ids)} deal(s) x "
+        f"{plan.repeats} repeats = ~{plan.estimated_llm_calls} LLM calls "
+        f"(metered=${plan.estimated_cost_usd:.2f}, list-equiv=${plan.list_price_equivalent_usd:.2f})"
+    )
+    if dry_run:
+        return
+    report = run_stability_study(
+        cases,
+        mode=mode_lit,
+        phase=phase_lit,
+        rubric_version=rv,
+        repeats=repeats,
+        max_deals=max_deals,
+        workers=workers,
+    )
+    m = report.metrics
+    click.echo(
+        f"Stability result: all_passed={m.all_passed} "
+        f"(completed={m.deals_completed}/{m.deals_attempted}, errors={m.transport_errors}, "
+        f"calls={m.total_llm_calls}, cost=${m.total_cost_usd:.2f})"
+    )
+    click.echo(
+        f"  pairwise={m.pairwise_agreement} alpha={m.ordinal_alpha} flips={m.extreme_flips} "
+        f"sd={m.within_deal_sd} icc={m.icc} reason_overlap={m.reason_overlap} "
+        f"gate_pass={m.gate_pass_rate} first_draft_gate={m.first_draft_gate_pass_rate}"
+    )
+
+
+@eval_group.command(name="grade")
+@click.argument("company")
+@click.option("--folder", type=click.Path(path_type=Path), default=None)
+@click.option(
+    "--purpose",
+    type=click.Choice(["quick_with_deck", "quick_deckless", "deep_dive"]),
+    required=True,
+)
+@click.option(
+    "--include-drafts",
+    is_flag=True,
+    default=False,
+    help="Include [draft] owner_bar.json checks before final owner confirmation.",
+)
+def eval_grade(
+    company: str,
+    folder: Path | None,
+    purpose: str,
+    include_drafts: bool,
+) -> None:
+    """Layer 2 gate-first owner-bar grading via isolated Opus 5.6 CLI judge."""
+    from typing import Literal, cast
+
+    cfg = load_config()
+    target = _resolve_company_folder(company, folder, cfg)
+    purpose_lit = cast("Literal['quick_with_deck', 'quick_deckless', 'deep_dive']", purpose)
+    result = grade_deal_folder(target, purpose_lit, include_drafts=include_drafts)
+    click.echo(
+        f"{result.company} [{result.purpose}]: status={result.status} "
+        f"score={result.score} passed={result.passed} (threshold={result.threshold})"
+    )
+    if result.gate_failures:
+        for f in result.gate_failures:
+            click.echo(f"  gate: {f}")
+    if result.missed_checks:
+        click.echo("  missed_checks: " + ", ".join(result.missed_checks))
+    if result.rationale:
+        click.echo(f"  rationale: {result.rationale}")
+
+
+@eval_group.command(name="status")
+def eval_status() -> None:
+    """Summarize recorded stability, owner-bar grade, and pairwise compare runs."""
+    click.echo(summarize_eval_status())
 
 
 @main.command()

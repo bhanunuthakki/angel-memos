@@ -54,7 +54,9 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 
+from fleetllm import child_env as _clean_env
 from pydantic import BaseModel, TypeAdapter
 
 # Boundary helper: narrows the CLI's JSON envelope (json.loads returns Any)
@@ -62,8 +64,8 @@ from pydantic import BaseModel, TypeAdapter
 _ENVELOPE_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
 
 # Override DEFAULT_MODEL per-call if you need higher fidelity (Opus) or speed (Haiku).
-DEFAULT_MODEL = "claude-sonnet-4-6"
-OPUS_MODEL = "claude-opus-4-7"
+DEFAULT_MODEL = "claude-sonnet-5-6"
+OPUS_MODEL = "claude-opus-5-6"
 DEFAULT_TIMEOUT_SECONDS = 600
 
 # Tools `extract_structured` is allowed to use. Deliberately read-only: the
@@ -122,16 +124,28 @@ def call_claude(
     """
     _verify_setup_once()
     assert _claude_cli_path is not None
-    result = subprocess.run(
-        [_claude_cli_path, "-p", "--model", model],
-        input=prompt,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=True,
-        timeout=timeout_seconds,
-    )
+    with tempfile.TemporaryDirectory(prefix="angel_claude_", ignore_cleanup_errors=True) as cwd:
+        result = subprocess.run(
+            [
+                _claude_cli_path,
+                "-p",
+                "--model",
+                model,
+                "--no-session-persistence",
+                "--safe-mode",
+                "--tools",
+                "",
+            ],
+            input=prompt,
+            cwd=cwd,
+            env=_clean_env(),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+            timeout=timeout_seconds,
+        )
     text = result.stdout.strip()
     if not text:
         raise RuntimeError(f"claude -p returned empty stdout. stderr: {result.stderr.strip()}")
@@ -186,16 +200,19 @@ def extract_structured[T: BaseModel](
 
     args = _build_extract_args(_claude_cli_path, model, additional_dirs)
 
-    completed = subprocess.run(
-        args,
-        input=augmented_prompt,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        timeout=timeout_seconds,
-    )
+    with tempfile.TemporaryDirectory(prefix="angel_claude_ext_", ignore_cleanup_errors=True) as cwd:
+        completed = subprocess.run(
+            args,
+            input=augmented_prompt,
+            cwd=cwd,
+            env=_clean_env(),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=timeout_seconds,
+        )
     if completed.returncode != 0:
         # `check=True` would lose stderr in the CalledProcessError repr on
         # Windows — surface it explicitly so callers can see what the CLI

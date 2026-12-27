@@ -33,6 +33,7 @@ type FileKind = Literal["angellist", "deck", "note", "other"]
 OUTPUT_FILENAMES: frozenset[str] = frozenset(
     {
         "diligence_topics.html",
+        "diligence_topics.json",
         "diligence_topics.md",  # legacy — older runs may have left this around
         "decision.md",
         "decision_review.md",
@@ -48,6 +49,7 @@ OUTPUT_FILENAMES: frozenset[str] = frozenset(
         ".founder_profiles_cache.json",
         ".comparable_deals_cache.json",
         ".recent_events_cache.json",
+        ".run_manifest.json",
         "private_entry.json",
         "public_entry.json",
         ".entry_meta.json",
@@ -164,7 +166,8 @@ def read_text(entry: FileEntry) -> str:
 # ---------------------------------------------------------------------------
 
 ANGELLIST_CACHE_FILENAME = ".angellist_cache.json"
-_DECK_CACHE_FILENAME = ".deck_content_cache.json"
+DECK_CACHE_FILENAME = ".deck_content_cache.json"
+_DECK_CACHE_FILENAME = DECK_CACHE_FILENAME
 
 
 def load_or_parse_angellist(folder: Path, materials: Materials) -> AngelListMetadata:
