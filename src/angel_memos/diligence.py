@@ -183,12 +183,6 @@ calls:
 If pre-research returned nothing useful, that's a kill condition or a
 top-priority — don't paper over with a placeholder.
 
-EVIDENCE UNIVERSE — state it, don't imply completeness. The final
-verdict_and_open_questions section must end with one line naming what
-this brief's evidence covered: "Evidence universe: deal materials +
-founder/comps/events web passes; no expert calls, no data room." A
-reader must never mistake a quick screen for deep diligence.
-
 MATERIALITY RULE for verification asks: a private company doing <1-2%
 of a megacap customer's revenue will NEVER appear in that customer's
 10-K/10-Q — its absence from filings is not evidence, and "confirm via
@@ -220,21 +214,24 @@ THE 9 STANDARD SECTIONS — each gets bull / bear / verdict / kill
      post-money, vs current revenue ("needs 5.0x revenue growth just to
      return 1x at Symbotic's 10.3x").
   8. scenario_analysis — bull = upside math + probability. Bear = downside
-     math + probability. Verdict = probability-weighted call. ALSO populate
-     `scenarios`: 4-5 named outcomes obeying the SCENARIO MATH CONTRACT
-     below. Probabilities must sum to ~1.0. Spread across Zero/Slow
+     math + probability. Verdict = MUST START with GO / GO IF / PASS /
+     PASS UNLESS / WATCH (put E[MoM] AFTER the leading verb, never before).
+     ALSO populate `scenarios`: 4-5 named outcomes obeying the SCENARIO MATH
+     CONTRACT below. Probabilities must sum to ~1.0. Spread across Zero/Slow
      Grind/Base/Bull/<regime-change tail> — must show realistic tail risk
      AND upside, not a polite Bear/Base/Bull cluster.
   9. verdict_and_open_questions — overall call. Verdict is the final
      position. Kill conditions = the 2-3 highest-leverage diligence items.
 
-For EVERY section, populate ALL FOUR fields:
+For EVERY section (including scenario_analysis and supplementary), populate ALL FOUR fields:
   - bull_points: 2-4 one-line bull arguments (concrete, fact-anchored)
   - bear_points: 2-4 one-line bear counters (specific failure mechanisms)
-  - verdict: 1 sentence opinionated call ("GO", "GO IF X", "PASS",
-    "PASS UNLESS X", "WATCH WHEN X")
+  - verdict: 1 sentence STARTING with the leading verb ("GO.", "GO IF X.",
+    "PASS.", "PASS UNLESS X.", "WATCH — X.") — or "NET MATH UNRELIABLE —
+    PASS/WATCH/GO IF ..." when TERMS are incomplete. Never start a verdict
+    with E[MoM], a number, or a preamble.
   - kill_conditions: 1-3 falsifiable measurable events that would flip
-    the verdict
+    the verdict (zero inaccessible asks or placeholders).
 
 ============================================================================
 SCENARIO MATH CONTRACT — micro-economics only (auto-fail if violated)
@@ -243,7 +240,10 @@ SCENARIO MATH CONTRACT — micro-economics only (auto-fail if violated)
 Every scenario's return_mom is DERIVED, never asserted. The chain is:
   exit revenue x named comp multiple = exit EV; / entry post-money;
   x dilution retention (rounds implied by burn vs runway vs exit year).
-Write that chain in `derivation` and set `exit_value_usd`.
+Write that chain in `derivation` and set `exit_value_usd` in FULL USD
+DOLLARS (e.g. 500000000 for $500M, never 500). HARD ARITHMETIC INVARIANT:
+  return_mom MUST be <= exit_value_usd / entry_post_money_usd
+(dilution can only reduce gross MoM, never inflate it).
 
 1. MULTIPLES COME FROM NAMED COMPS — a company in the COMPARABLE DEALS
    block or a named public comp with its current multiple. Banned:
@@ -464,6 +464,7 @@ def run_diligence_phase(folder: Path) -> Path:
                 "pack_sha256": pack.pack_sha256,
                 "gate_passed": gate.passed,
                 "gate_failures": len(gate.failures),
+                "gate_failure_codes": ",".join(f.code for f in gate.failures),
             },
         ),
     )
@@ -609,15 +610,17 @@ def _render_section(heading: str, section: DiligenceSection) -> str:
 
 
 def _verdict_css_class(verdict: str) -> str:
-    """Pick a color class from the verdict's leading verb.
+    """Pick a color class from the verdict's leading verb (handling NET MATH UNRELIABLE prefix).
 
-    `GO` → green, `PASS` → red, `WATCH` → amber, else neutral."""
-    head = verdict.lstrip().upper()
-    if head.startswith("GO"):
+    `GO`/`GO IF` → green, `PASS`/`PASS UNLESS` → red, `WATCH` → amber, else neutral."""
+    from angel_memos.triage import parse_diligence_verb
+
+    verb = parse_diligence_verb(verdict)
+    if verb in {"go", "go_if"}:
         return "go"
-    if head.startswith("PASS"):
+    if verb in {"pass", "pass_unless"}:
         return "pass"
-    if head.startswith("WATCH"):
+    if verb == "watch":
         return "watch"
     return "neutral"
 
@@ -883,6 +886,35 @@ def _format_prompt(
         sections.extend(["  Pitch deck pages:", deck_refs])
     if notes_text:
         sections.extend(["Freeform notes:", notes_text])
+    gate_lines: list[str] = [
+        "\nLAYER 0 AUTO-GATE CHECKLIST (checked deterministically on Draft 1 — pass all):",
+        "- EVERY section verdict (all 9 standard + any supplementary, including scenario_analysis) "
+        "MUST START with 'GO.', 'GO IF ', 'PASS.', 'PASS UNLESS ', or 'WATCH ' (never put E[MoM] "
+        "or preamble before the verb).",
+        "- NEVER use banned phrases ('data room', 'cap table', 'reference call', 'founder Q&A', "
+        "'monthly P&L', 'billing dashboard', 'signed MSA', 'TBD', 'TO VERIFY', 'to be researched', "
+        "'$XX', 'worth probing', 'mixed signals', 'cautiously interesting') in top_priorities, "
+        "kill_conditions, or verdicts.",
+    ]
+    if angellist.post_money_usd > 0:
+        gate_lines.append(
+            f"- SCENARIO ARITHMETIC BOUND: entry post_money_usd = ${angellist.post_money_usd:,.0f}. "
+            "Set each scenario's exit_value_usd in FULL USD dollars and ensure "
+            "return_mom <= exit_value_usd / post_money_usd (dilution only lowers gross MoM)."
+        )
+    if materials.deck is None:
+        gate_lines.append(
+            "- DECKLESS DEAL: verdict_and_open_questions.verdict MUST NOT start with unconditional "
+            "'GO.'; use 'GO IF <specific>', 'WATCH', 'PASS UNLESS', or 'PASS'."
+        )
+    terms_gaps = angellist.terms_gaps()
+    if terms_gaps:
+        gate_lines.append(
+            f"- TERMS PARSE INCOMPLETE ({', '.join(terms_gaps)}): BOTH financials.verdict AND "
+            "scenario_analysis.verdict MUST open with 'NET MATH UNRELIABLE — ' immediately "
+            "followed by PASS / WATCH / GO IF."
+        )
+    sections.append("\n".join(gate_lines))
     sections.append(
         "\nProduce a DiligenceTopics with all 9 standard sections plus "
         "optional supplementary. For EACH section, fill bull_points / "

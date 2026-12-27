@@ -763,3 +763,43 @@ def test_resolved_judge_model_fails_loudly_when_policy_unavailable(
     monkeypatch.setenv("AGENT_INSTRUCTIONS_HOME", str(tmp_path / "missing"))
     with pytest.raises(PolicyError):
         judge_mod.resolved_judge_model()
+
+
+def test_v23_deckless_red_flag_reflects_evidence_pack_and_diligence_prompt_checklist(
+    tmp_path: Path,
+) -> None:
+    from angel_memos import diligence as dil_mod
+
+    scores = dict.fromkeys(V2_WEIGHTS, 60.0)
+    rep_v23 = _score_report(scores, deck_present=False, rubric_version=RubricVersion.V2_3)
+    assert any("AngelList memo prose" in f for f in rep_v23.red_flags)
+    assert all("AL terms only" not in f for f in rep_v23.red_flags)
+
+    # Diligence CSS class handles NET MATH UNRELIABLE prefix.
+    assert dil_mod._verdict_css_class("NET MATH UNRELIABLE — PASS. Pricing unverified.") == "pass"
+    assert dil_mod._verdict_css_class("NET MATH UNRELIABLE — GO IF terms verified.") == "go"
+
+    # Diligence prompt injects dynamic Layer 0 checklist for deckless + terms-gap deals.
+    al_pdf = tmp_path / "al.pdf"
+    al_pdf.write_bytes(b"%PDF-1.4")
+    mats = Materials(
+        folder=tmp_path,
+        angellist=FileEntry(path=al_pdf, kind="angellist"),
+        deck=None,
+        notes=[],
+        other=[],
+    )
+    prompt = dil_mod._format_prompt(
+        [],
+        [],
+        mats,
+        _al(incomplete_terms=True),
+        None,
+        [],
+        None,
+        None,
+    )
+    assert "LAYER 0 AUTO-GATE CHECKLIST" in prompt
+    assert "DECKLESS DEAL:" in prompt
+    assert "TERMS PARSE INCOMPLETE" in prompt
+    assert "SCENARIO ARITHMETIC BOUND:" in prompt
