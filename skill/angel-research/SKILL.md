@@ -49,11 +49,21 @@ founder evidence, comparables, kill conditions, and open questions.
   remembered figure has been observed off by 2x within a single quarter.
 - Exit math follows the micro contract: exit revenue × named-comp multiple →
   exit EV → ÷ entry post-money → × dilution retention → net of the preference
-  stack and fees. Probabilities cite company-specific execution gates;
-  population base rates are a closing sanity check only. Include exactly one
-  first-principles regime-change tail scenario (what economics regime the
-  asset could unlock, priced units × displaced cost × capture) in place of a
-  generic "generational" cell.
+  stack, fees, and carry. Explicitly test whether net outcomes clear a
+  **20–25% net IRR** hurdle over the realistic exit horizon. When entry
+  valuation is high or later-stage, weigh whether it is an overpriced hot deal
+  vs possibly worth considering based on inflection and quality — never apply a
+  robotic price cutoff. Treat category history as analytical context (variables
+  move), never a lazy auto-reject. Probabilities cite company-specific
+  execution gates; population base rates are a closing sanity check only.
+  Include exactly one first-principles regime-change tail scenario (what
+  economics regime the asset could unlock, priced units × displaced cost ×
+  capture) in place of a generic "generational" cell.
+- For repeat or past founders, verify actual outcomes of prior exits/companies
+  (layoffs, markdowns, shutdowns, post-exit trajectory) rather than crediting
+  brand names at face value. For software/product companies, check Product
+  Hunt, G2, app/store ratings, and Glassdoor for customer/retention signal (or
+  note N/A when pre-launch or non-software).
 - Memo recommendations take a side: `GO`, `GO IF X`, `PASS`, `PASS UNLESS X`, or
   `WATCH WHEN X`.
 

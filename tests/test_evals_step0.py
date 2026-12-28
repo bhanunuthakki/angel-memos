@@ -340,13 +340,16 @@ def test_capture_corpus_and_blind_labels_strip_ai_outputs(tmp_path: Path) -> Non
 
 def test_owner_bar_validates_and_has_owner_provenance() -> None:
     bar = load_owner_bar()
-    assert bar.version == 1
+    assert bar.version == 2
     assert bar.policy.judge_model == "claude-opus-5-6"
     assert len(checks_for("quick_with_deck", bar)) >= 8
     assert len(checks_for("quick_deckless", bar)) >= 8
     assert len(checks_for("deep_dive", bar)) >= 8
     ids = [c.id for c in bar.checks]
     assert len(ids) == len(set(ids))
+    assert "net_irr_hurdle_20_25" in ids
+    assert "valuation_vs_quality_check" in ids
+    assert "category_base_rate_theres_a_reason" not in ids
     assert all(c.status == "confirmed" for c in bar.checks)
     # Verify JSON is valid UTF-8 and contains no personal paths.
     raw = json.dumps(bar.model_dump(mode="json"))

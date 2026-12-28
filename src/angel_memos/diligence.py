@@ -201,21 +201,38 @@ THE 9 STANDARD SECTIONS — each gets bull / bear / verdict / kill
      it's defensible. Bear: who squeezes from above or below.
   4. competitive_landscape — name comps from the COMPARABLE DEALS block
      inline. Bull: differentiated how (structural vs. executional). Bear:
-     replicable in 18 months by which incumbent.
+     replicable in 18 months by which incumbent. For software/product
+     deals, include Product Hunt / G2 / app-store / Glassdoor review
+     signals from RECENT EVENTS (or explicitly note N/A if pre-launch /
+     non-software, and list checking them in `top_priorities` if unswept).
+     Treat category history as analytical context, never a lazy auto-reject.
   5. opportunities_and_risks — bull = growth vectors + tailwinds. Bear =
      specific failure mechanisms (NOT "competition" / "execution"). Each
      bear must name a concrete mechanism.
-  6. team — cite pedigree tier from FOUNDER PROFILES block. Bull: why
-     they execute. Bear: specific gap (commercial / technical / domain).
+  6. team — cite pedigree tier from FOUNDER PROFILES block. For repeat or
+     past founders, explicitly state actual prior exit / prior company
+     outcomes (post-exit trajectory, layoffs, markdowns, shutdowns) rather
+     than crediting headline logos at face value. Bull: why they execute.
+     Bear: specific gap (commercial / technical / domain).
   7. financials — anchor valuation against comps. Bull: why entry price
      is defensible. Bear: specific multiple/ratio that's offside.
-     MANDATORY bullet (bull or bear, wherever it lands): BREAK-EVEN
-     GROWTH — revenue needed at the named comp multiple to justify entry
-     post-money, vs current revenue ("needs 5.0x revenue growth just to
-     return 1x at Symbotic's 10.3x").
+     MANDATORY bullets (bull or bear, wherever they land):
+     - BREAK-EVEN GROWTH: revenue needed at the named comp multiple to
+       justify entry post-money, vs current revenue ("needs 5.0x revenue
+       growth just to return 1x at Symbotic's 10.3x").
+     - VALUATION-VS-QUALITY CHECK: when entry valuation is rich or
+       later-stage, explicitly weigh whether this is an overpriced hot
+       deal vs possibly worth considering based on quality/inflection —
+       never apply a robotic price cutoff.
+     - LABEL UNVERIFIED COMPANY METRICS: mark deck/AL-stated traction,
+       benchmark, or unit-cost figures as "(company_claimed)" unless
+       independently verified.
   8. scenario_analysis — bull = upside math + probability. Bear = downside
      math + probability. Verdict = MUST START with GO / GO IF / PASS /
-     PASS UNLESS / WATCH (put E[MoM] AFTER the leading verb, never before).
+     PASS UNLESS / WATCH (put E[MoM] and net IRR AFTER the leading verb,
+     never before). Explicitly test whether net return after all fees,
+     carry, and dilution clears a 20-25% net IRR hurdle over the realistic
+     exit horizon (e.g. ~3.0-4.8x net over 6-7 yrs, ~2.5-3.8x over 5 yrs).
      ALSO populate `scenarios`: 4-5 named outcomes obeying the SCENARIO MATH
      CONTRACT below. Probabilities must sum to ~1.0. Spread across Zero/Slow
      Grind/Base/Bull/<regime-change tail> — must show realistic tail risk
