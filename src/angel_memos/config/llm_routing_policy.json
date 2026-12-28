@@ -27,5 +27,8 @@
   "workload_classes": {
     "application": "fleet_default",
     "judge": "explicit_registration_required"
+  },
+  "model_effort_defaults": {
+    "gemini-4-neon": "high"
   }
 }
