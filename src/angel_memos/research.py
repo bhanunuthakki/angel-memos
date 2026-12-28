@@ -44,8 +44,9 @@ REQUIRED searches (run all of them — do not skip):
   1. WebSearch: "<founder name> LinkedIn <current company name>"
   2. WebSearch: "<founder name> founder exit acquisition"
   3. WebSearch: "<founder name> CEO CTO previously"
-  4. For each prior company you identify:
-     - WebSearch: "<prior company> acquisition IPO outcome"
+  4. For each prior company or prior exit you identify:
+     - WebSearch: "<prior company> acquisition IPO outcome layoffs shutdown markdown"
+       (verify actual post-exit trajectory, not just headline logos)
      - WebSearch: "<prior company> Glassdoor reviews" (sentiment only —
        don't transcribe; just note if reviews flag leadership concerns)
 
@@ -367,6 +368,8 @@ REQUIRED searches (adapt names; record each in `searches_run`):
      their vendor strategy
   4. "<category> acquisition OR insourcing OR shutdown <this year>"
   5. "<top competitor> funding OR contract <this year>"
+  6. For software/product companies: "<company> G2 OR 'Product Hunt' OR Trustpilot OR Glassdoor reviews"
+     (surface real user/retention/quality signal — note if no public reviews exist yet)
 
 MATERIAL means it could move the investment decision:
   - Executive quotes about maturity/timelines (a customer CEO saying
