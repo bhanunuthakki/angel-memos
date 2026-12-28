@@ -34,7 +34,7 @@ dev = [
 requires-dist = [
     { name = "basedpyright", marker = "extra == 'dev'", specifier = "==1.39.4" },
     { name = "click", specifier = ">=8.1" },
-    { name = "fleetllm", url = "https://github.com/bhanunuthakki/agent-instructions/releases/download/fleetllm-v0.1.0/fleetllm-0.1.0-py3-none-any.whl" },
+    { name = "fleetllm", url = "https://github.com/bhanunuthakki/agent-instructions/releases/download/fleetllm-v0.1.1/fleetllm-0.1.1-py3-none-any.whl" },
     { name = "google-api-python-client", specifier = ">=2.130" },
     { name = "google-auth-oauthlib", specifier = ">=1.2" },
     { name = "google-genai", specifier = ">=3.5.0" },
@@ -311,10 +311,10 @@ wheels = [
 
 [[package]]
 name = "fleetllm"
-version = "0.1.0"
-source = { url = "https://github.com/bhanunuthakki/agent-instructions/releases/download/fleetllm-v0.1.0/fleetllm-0.1.0-py3-none-any.whl" }
+version = "0.1.1"
+source = { url = "https://github.com/bhanunuthakki/agent-instructions/releases/download/fleetllm-v0.1.1/fleetllm-0.1.1-py3-none-any.whl" }
 wheels = [
-    { url = "https://github.com/bhanunuthakki/agent-instructions/releases/download/fleetllm-v0.1.0/fleetllm-0.1.0-py3-none-any.whl", hash = "sha256:f2d8c4af79994c824455671b1dc4377697d913ae605e370541d93c3315f8184d" },
+    { url = "https://github.com/bhanunuthakki/agent-instructions/releases/download/fleetllm-v0.1.1/fleetllm-0.1.1-py3-none-any.whl", hash = "sha256:5b6a1616d535d882702e910b79602580217cb226f3f3063d7f28879f8ce5d646" },
 ]
 
 [[package]]
