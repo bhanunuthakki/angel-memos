@@ -347,7 +347,71 @@ def test_owner_bar_validates_and_has_owner_provenance() -> None:
     assert len(checks_for("deep_dive", bar)) >= 8
     ids = [c.id for c in bar.checks]
     assert len(ids) == len(set(ids))
+    assert all(c.status == "confirmed" for c in bar.checks)
     # Verify JSON is valid UTF-8 and contains no personal paths.
     raw = json.dumps(bar.model_dump(mode="json"))
     assert Path.home().as_posix() not in raw
     assert ("/Us" + "ers/") not in raw
+
+
+def test_summarize_owner_calibration_harvests_decision_md_and_active_roots(tmp_path: Path) -> None:
+    from angel_memos.evals import summarize_owner_calibration
+
+    cfg = Config(
+        evaluation_root=tmp_path / "drive" / "Evaluation",
+        portfolio_root=tmp_path / "drive" / "Portfolio",
+        passed_root=tmp_path / "drive" / "Passed",
+    )
+    # Active evaluation deal -> LOOK; score 62.0 -> triage LOOK (caught).
+    eval_deal = cfg.evaluation_root / "ActiveCo"
+    eval_deal.mkdir(parents=True)
+    (eval_deal / "score_report.json").write_text(
+        _sample_score_report("ActiveCo", deck_present=True).model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+    # Passed deal with decision.md (verdict: pass) -> PASS; low flat score -> triage PASS.
+    low_report = _sample_score_report("FlatCo", deck_present=True)
+    low_factors = [f.model_copy(update={"score": 30.0}) for f in low_report.factors]
+    low_report = low_report.model_copy(
+        update={
+            "factors": low_factors,
+            "total": 30.0,
+            "band": ScoreBand.PASS,
+            "effective_band": ScoreBand.PASS,
+        }
+    )
+    pass_deal = cfg.passed_root / "FlatCo"
+    pass_deal.mkdir(parents=True)
+    (pass_deal / "score_report.json").write_text(
+        low_report.model_dump_json(indent=2), encoding="utf-8"
+    )
+    (pass_deal / "decision.md").write_text(
+        "---\n"
+        "company: FlatCo\n"
+        "verdict: pass\n"
+        "conviction: high\n"
+        "check_usd: 0\n"
+        "post_money_usd: 20000000\n"
+        "valuation_method: custom\n"
+        "top_reasons: ['weak moat', 'small tam', 'high burn']\n"
+        "top_risks: ['churn', 'competition', 'pricing']\n"
+        "raw_reasoning: Flat mediocre deal.\n"
+        "---\n",
+        encoding="utf-8",
+    )
+    # Passed deal without decision.md -> unlabeled_scored.
+    unlabeled_deal = cfg.passed_root / "UnlabeledCo"
+    unlabeled_deal.mkdir(parents=True)
+    (unlabeled_deal / "score_report.json").write_text(
+        low_report.model_dump_json(indent=2), encoding="utf-8"
+    )
+
+    cal = summarize_owner_calibration(cfg)
+    assert cal.look_total == 1
+    assert cal.look_caught == 1
+    assert cal.look_missed_fn == 0
+    assert cal.look_recall == 1.0
+    assert cal.pass_total == 1
+    assert cal.pass_filtered == 1
+    assert cal.pass_filter_rate == 1.0
+    assert cal.unlabeled_scored == 1

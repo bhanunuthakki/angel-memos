@@ -615,6 +615,11 @@ def test_rubrics_expand_includes_and_weights_sum_to_one() -> None:
 
 
 def test_grade_reply_enforces_hard_gate_caps_and_gate_first_skips_judge(tmp_path: Path) -> None:
+    from angel_memos.evals import checks_for
+
+    confirmed_checks = {
+        c.id: (c.id != "prior_company_outcome_reality") for c in checks_for("quick_with_deck")
+    }
     # High facet scores (1.0 everywhere) capped to 0.5 when contradictory_event_ignored=0.0.
     reply = json.dumps(
         {
@@ -628,7 +633,7 @@ def test_grade_reply_enforces_hard_gate_caps_and_gate_first_skips_judge(tmp_path
                 "contradictory_event_ignored": 0.0,
                 "verdict_unsupported": 1.0,
             },
-            "checks": {},
+            "checks": confirmed_checks,
             "rationale": "Ignored contradictory customer CEO quote.",
         }
     )
@@ -636,6 +641,7 @@ def test_grade_reply_enforces_hard_gate_caps_and_gate_first_skips_judge(tmp_path
     assert graded.status == "graded"
     assert graded.score == 0.5
     assert graded.passed is False
+    assert graded.missed_checks == ["prior_company_outcome_reality"]
 
     # Gate-first: malformed deep dive fails immediately with ZERO judge calls.
     (tmp_path / "research_memo.md").write_text("# Too short TBD", encoding="utf-8")

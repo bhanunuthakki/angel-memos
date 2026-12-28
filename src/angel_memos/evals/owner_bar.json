@@ -1,5 +1,5 @@
 {
-  "about": "The owner's bar for angel-memos research and triage reports. Mirrors earnings-summary/src/kernel/evals/owner_bar.json: every check must come from a real judgment the owner made (never model-invented checks). Draft entries below were harvested verbatim from the owner's minimal-AI private investing log (anonymized to keep this public repo free of deal names) and await owner confirmation or edits.",
+  "about": "The owner's bar for angel-memos research and triage reports. Mirrors earnings-summary/src/kernel/evals/owner_bar.json: every check must come from a real judgment the owner made (never model-invented checks). All 10 entries below were harvested from the owner's minimal-AI private investing log (anonymized to keep this public repo free of deal names) and confirmed by the owner on 2026-12-27.",
   "version": 1,
   "policy": {
     "judge_model": "claude-opus-5-6",
@@ -42,7 +42,7 @@
       "owner_said": "Awful Glassdoor review which might be because of the shut down / layoffs; CEO's prior company sold ... now down sharply from peak — doesn't inspire confidence.",
       "said_on": "2026-12-26",
       "source": "private_angel_log_minimal_ai",
-      "status": "draft"
+      "status": "confirmed"
     },
     {
       "id": "category_base_rate_theres_a_reason",
@@ -51,7 +51,7 @@
       "owner_said": "There's a reason: ... have largely shat the bed (i.e. not good returns on capital), but if anyone could do it, these guys could (unit economics make sense on a high level).",
       "said_on": "2026-12-26",
       "source": "private_angel_log_minimal_ai",
-      "status": "draft"
+      "status": "confirmed"
     },
     {
       "id": "net_return_hurdle_vs_public",
@@ -60,7 +60,7 @@
       "owner_said": "Not much more compelling than public markets ... Likely possible to capture upside with significantly more information when it becomes public company.",
       "said_on": "2026-12-26",
       "source": "private_angel_log_minimal_ai",
-      "status": "draft"
+      "status": "confirmed"
     },
     {
       "id": "capped_outcome_ceiling_check",
@@ -69,7 +69,7 @@
       "owner_said": "Seems like a glorified CRM, might not get a scaled company multiple ... Most likely success case just seems like a low $100s of millions acquisition.",
       "said_on": "2026-12-26",
       "source": "private_angel_log_minimal_ai",
-      "status": "draft"
+      "status": "confirmed"
     },
     {
       "id": "balance_sheet_and_act_ii_financing",
@@ -78,7 +78,7 @@
       "owner_said": "Exposure to energy prices — significant balance sheet risk; do they have the sophistication to raise the right financing instead of accumulating balance sheet risk?",
       "said_on": "2026-12-26",
       "source": "private_angel_log_minimal_ai",
-      "status": "draft"
+      "status": "confirmed"
     },
     {
       "id": "buyer_incentive_and_gtm_friction",
@@ -87,7 +87,7 @@
       "owner_said": "No real incentive for buyers to use ... rip & replace is difficult — how will they build the book?",
       "said_on": "2026-12-26",
       "source": "private_angel_log_minimal_ai",
-      "status": "draft"
+      "status": "confirmed"
     },
     {
       "id": "public_customer_product_reviews",
@@ -96,7 +96,7 @@
       "owner_said": "G2 and other reviews seems pretty mixed; Glassdoor is mixed 3s; product ratings in the 3.5 to 4 star range — might not have retention after initial curiosity.",
       "said_on": "2026-12-26",
       "source": "private_angel_log_minimal_ai",
-      "status": "draft"
+      "status": "confirmed"
     },
     {
       "id": "stage_and_entry_price_fit",
@@ -105,7 +105,7 @@
       "owner_said": "Pre-money <$30M (i.e. Seed, Seed+, some Series A) ... Outside ideal stage range — we want seed stage team based macro bets.",
       "said_on": "2026-12-26",
       "source": "private_angel_log_minimal_ai",
-      "status": "draft"
+      "status": "confirmed"
     },
     {
       "id": "bounded_gap_and_wait_for_proof",
@@ -114,7 +114,7 @@
       "owner_said": "Limited info on GTM, progress, manufacturing advantage ... Effectively okay to leave some upside on the table for more proof points.",
       "said_on": "2026-12-26",
       "source": "private_angel_log_minimal_ai",
-      "status": "draft"
+      "status": "confirmed"
     },
     {
       "id": "spiky_upside_preserved",
@@ -123,7 +123,7 @@
       "owner_said": "angel investments are going to be a power law game.",
       "said_on": "2026-12-26",
       "source": "owner_eval_alignment",
-      "status": "draft"
+      "status": "confirmed"
     }
   ]
 }

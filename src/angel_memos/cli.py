@@ -39,6 +39,7 @@ from angel_memos.evals import (
     plan_stability_study,
     run_stability_study,
     summarize_eval_status,
+    summarize_owner_calibration,
 )
 from angel_memos.ingest import IngestResult, default_inbox, run_ingest
 from angel_memos.memo import (
@@ -483,8 +484,21 @@ def eval_grade(
 
 @eval_group.command(name="status")
 def eval_status() -> None:
-    """Summarize recorded stability, owner-bar grade, and pairwise compare runs."""
+    """Summarize recorded eval runs and live owner-decision calibration."""
     click.echo(summarize_eval_status())
+    cal = summarize_owner_calibration(load_config())
+    if cal.look_total or cal.pass_total:
+        recall_str = f"{cal.look_recall * 100:.1f}%" if cal.look_recall is not None else "n/a"
+        filt_str = (
+            f"{cal.pass_filter_rate * 100:.1f}%" if cal.pass_filter_rate is not None else "n/a"
+        )
+        click.echo(
+            f"Owner calibration (from decision.md + active folders): "
+            f"LOOK recall={cal.look_caught}/{cal.look_total} ({recall_str}, FN={cal.look_missed_fn}); "
+            f"PASS auto-filtered={cal.pass_filtered}/{cal.pass_total} ({filt_str}, "
+            f"unresolved={cal.pass_unresolved}, flagged_look={cal.pass_flagged_look}); "
+            f"unlabeled_scored={cal.unlabeled_scored}"
+        )
 
 
 @main.command()
