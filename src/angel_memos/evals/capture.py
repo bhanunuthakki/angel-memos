@@ -428,3 +428,90 @@ def export_blind_labels(
     md_lines.append("")
     md_path.write_text("\n".join(md_lines), encoding="utf-8")
     return {"csv": csv_path, "md": md_path}
+
+
+class OwnerCalibrationSummary(BaseModel):
+    """Live triage calibration harvested from existing `decision.md` and folder states.
+
+    Avoids manual CSV backfilling: every deal you already decided (`decision.md`)
+    or keep in `evaluation/` / `portfolio/` automatically contributes to recall
+    and auto-filter tracking as future decisions accumulate.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    look_total: int = 0
+    look_caught: int = 0
+    look_missed_fn: int = 0
+    pass_total: int = 0
+    pass_filtered: int = 0
+    pass_unresolved: int = 0
+    pass_flagged_look: int = 0
+    unlabeled_scored: int = 0
+
+    @property
+    def look_recall(self) -> float | None:
+        return round(self.look_caught / self.look_total, 4) if self.look_total else None
+
+    @property
+    def pass_filter_rate(self) -> float | None:
+        return round(self.pass_filtered / self.pass_total, 4) if self.pass_total else None
+
+
+def summarize_owner_calibration(cfg: Config) -> OwnerCalibrationSummary:
+    """Compute live triage recall/filter stats from `decision.md` + folder roots."""
+    from angel_memos.memo import parse_decision
+    from angel_memos.triage import TriageVerdict, compute_triage_verdict
+
+    look_total = look_caught = look_missed = 0
+    pass_total = pass_filtered = pass_unresolved = pass_flagged = 0
+    unlabeled = 0
+
+    for root_name, folder in _deal_folders(cfg):
+        score_path = folder / SCORE_JSON_FILENAME
+        if not score_path.is_file():
+            continue
+        try:
+            report = ScoreReport.model_validate_json(score_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+
+        owner_label: Literal["LOOK", "PASS"] | None = None
+        decision_path = folder / "decision.md"
+        if decision_path.is_file():
+            with contextlib.suppress(Exception):
+                dec = parse_decision(decision_path)
+                owner_label = "PASS" if dec.verdict.value == "pass" else "LOOK"
+        elif root_name in ("evaluation", "portfolio"):
+            owner_label = "LOOK"
+
+        if owner_label is None:
+            unlabeled += 1
+            continue
+
+        triage = compute_triage_verdict(report).verdict
+        if owner_label == "LOOK":
+            look_total += 1
+            if triage is TriageVerdict.PASS:
+                look_missed += 1
+            else:
+                look_caught += 1
+        else:
+            pass_total += 1
+            if triage is TriageVerdict.PASS:
+                pass_filtered += 1
+            elif triage is TriageVerdict.UNRESOLVED:
+                pass_unresolved += 1
+            else:
+                pass_flagged += 1
+
+    return OwnerCalibrationSummary(
+        look_total=look_total,
+        look_caught=look_caught,
+        look_missed_fn=look_missed,
+        pass_total=pass_total,
+        pass_filtered=pass_filtered,
+        pass_unresolved=pass_unresolved,
+        pass_flagged_look=pass_flagged,
+        unlabeled_scored=unlabeled,
+    )
