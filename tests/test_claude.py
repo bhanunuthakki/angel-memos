@@ -221,8 +221,8 @@ def test_resolve_gemini_api_key_prefers_env_then_project_then_instructions(
     tmp_path: Path,
 ) -> None:
     instructions = tmp_path / "agent-instructions"
-    (instructions / "snippets").mkdir(parents=True)
-    (instructions / "snippets" / "llm_policy.py").write_text("", encoding="utf-8")
+    instructions.mkdir(parents=True)
+    (instructions / "GLOBAL.md").write_text("# Global\n", encoding="utf-8")
     (instructions / ".env").write_text("GEMINI_API_KEY=from-file\n", encoding="utf-8")
 
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
@@ -242,9 +242,9 @@ def test_agent_instructions_root_finds_sibling_checkout(
     applications = tmp_path / "Applications"
     module_path = applications / "angel-memos" / "src" / "angel_memos" / "llm.py"
     root = applications / "agent-instructions"
-    policy = root / "snippets" / "llm_policy.py"
-    policy.parent.mkdir(parents=True)
-    policy.write_text("", encoding="utf-8")
+    marker = root / "GLOBAL.md"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("# Global\n", encoding="utf-8")
     monkeypatch.delenv(llm.AGENT_INSTRUCTIONS_ROOT_ENV_VAR, raising=False)
     monkeypatch.setattr(llm, "__file__", str(module_path))
 

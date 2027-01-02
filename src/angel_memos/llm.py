@@ -997,7 +997,7 @@ def _agent_instructions_root() -> Path:
 
     candidates = (Path(__file__).resolve().parents[3] / "agent-instructions",)
     for candidate in candidates:
-        if (candidate / "snippets" / "llm_policy.py").is_file():
+        if (candidate / "GLOBAL.md").is_file():
             return candidate
     raise FileNotFoundError(
         "agent-instructions root not found; set " + AGENT_INSTRUCTIONS_ROOT_ENV_VAR
